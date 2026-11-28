@@ -10,7 +10,7 @@ test.describe("landing page", () => {
     );
     await expect(page.getByText("Live order book", { exact: true })).toBeVisible();
     await expect(page.getByText("Invariant violations")).toBeVisible();
-    await expect(page.getByText("Engine time per command (median)")).toBeVisible();
+    await expect(page.getByText("Median bot command")).toBeVisible();
 
     await page.getByRole("button", { name: "Buy 5 shares at market" }).click();
     await expect(page.getByText(/What the exchange did with ord_\d+/)).toBeVisible();
