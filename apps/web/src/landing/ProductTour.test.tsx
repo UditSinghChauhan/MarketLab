@@ -25,7 +25,7 @@ describe("ProductTour", () => {
     expect(selected()).toHaveTextContent("Trading terminal");
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAccessibleName(/Trading terminal/);
-    expect(screen.getByRole("img")).toHaveAttribute("src", "/tour/terminal-1120.webp");
+    expect(screen.getByRole("img")).toHaveAttribute("src", "/tour/terminal-1280.webp");
     expect(screen.getByRole("link", { name: "Open the terminal" })).toHaveAttribute(
       "href",
       "/terminal",
@@ -47,7 +47,7 @@ describe("ProductTour", () => {
     await user.keyboard("{ArrowRight}");
     expect(selected()).toHaveTextContent("Engine inspector");
     expect(selected()).toHaveFocus();
-    expect(screen.getByRole("img")).toHaveAttribute("src", "/tour/inspector-1120.webp");
+    expect(screen.getByRole("img")).toHaveAttribute("src", "/tour/inspector-1280.webp");
 
     await user.keyboard("{End}");
     expect(selected()).toHaveTextContent("Verified replay");
@@ -67,11 +67,17 @@ describe("ProductTour", () => {
     expect(screen.getByRole("link", { name: "Run the replay" })).toHaveAttribute("href", "/replay");
   });
 
-  it("offers two widths of each screenshot", () => {
+  it("offers each screenshot at 1x and 2x, sized so nothing moves while it loads", () => {
     renderTour();
-    expect(screen.getByRole("img").getAttribute("srcset")).toBe(
-      "/tour/terminal-1120.webp 1120w, /tour/terminal-2240.webp 2240w",
+    const image = screen.getByRole("img");
+    expect(image.getAttribute("srcset")).toBe(
+      "/tour/terminal-1280.webp 1280w, /tour/terminal-2560.webp 2560w",
     );
+    expect(image.getAttribute("sizes")).toBe(
+      "(min-width: 1330px) 1232px, (min-width: 1152px) 1104px, calc(100vw - 48px)",
+    );
+    expect(image).toHaveAttribute("width", "1280");
+    expect(image).toHaveAttribute("height", "800");
   });
 
   it("serves phones a crop of each screen, sized so nothing moves while it loads", async () => {

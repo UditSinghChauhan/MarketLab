@@ -6,7 +6,7 @@
  *   apple-touch-icon.png   180 px home-screen icon
  *   icon-192.png, icon-512.png   web manifest icons
  *   tour/*.webp            the landing page's product tour: terminal,
- *                          inspector and verified replay, at two widths,
+ *                          inspector and verified replay, at 1x and 2x,
  *                          plus a phone crop of each (tour/*-phone-*.webp)
  *
  * Usage: start the app (`npm run build && npm start`, or the dev servers), then
@@ -14,7 +14,7 @@
  * Set CHROME_PATH to use an installed Chrome instead of Playwright's browser.
  */
 
-/* global document, window, HTMLElement, Image -- used only inside page.evaluate, which runs in the browser */
+/* global document, window, HTMLElement, Image, getComputedStyle -- used only inside page.evaluate, which runs in the browser */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -26,14 +26,28 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, "../public");
 const fonts = path.resolve(here, "../../../node_modules/@fontsource/ibm-plex-sans/files");
 const baseUrl = process.env.BASE_URL ?? "http://localhost:8080";
-/** Widths of each tour image; the landing page lists both in `srcset`. */
-const TOUR_WIDTHS = [1120, 2240];
+/**
+ * The desktop tour: the whole 1280 × 800 terminal, the narrowest width with its
+ * three-column layout, captured at 2x. On wide screens the landing page shows
+ * it TOUR_SHOWN px wide (ProductTour's `sizes`): at least 90 % of its real size.
+ */
+const FRAME = { width: 1280, height: 800, scale: 2 };
+const TOUR_SHOWN = 1232;
+if (TOUR_SHOWN / FRAME.width < 0.9) {
+  throw new Error(
+    `A ${String(FRAME.width)} px frame shown at ${String(TOUR_SHOWN)} px is under 90 %`,
+  );
+}
+/** Widths of each tour image, 1x and 2x, so neither is resampled; both are in `srcset`. */
+const TOUR_WIDTHS = [FRAME.width, FRAME.width * FRAME.scale];
 /**
  * The phone crops: a 400 × 600 CSS px region of the product at a phone's width,
  * so its text shows at about its real size on a phone. Rendered at 3x.
  */
 const PHONE = { width: 400, height: 600, scale: 3 };
 const PHONE_WIDTHS = [800, 1200];
+/** What a crop's bottom edge may not cut through: rows of a table, list or book, text, controls. */
+const ROWS = "tr, li, button, p, h1, h2, h3, dt, dd, label, input, select, svg, img";
 
 const dataUrl = async (file, type) =>
   `data:${type};base64,${(await readFile(file)).toString("base64")}`;
@@ -112,8 +126,8 @@ try {
 
 async function renderTour(browser) {
   const page = await browser.newPage({
-    viewport: { width: 1280, height: 800 },
-    deviceScaleFactor: 2,
+    viewport: { width: FRAME.width, height: FRAME.height },
+    deviceScaleFactor: FRAME.scale,
   });
   await page.addInitScript(() => localStorage.setItem("marketlab.guide", "done"));
   const shots = {};
@@ -168,14 +182,36 @@ async function renderPhoneTour(browser) {
     hasTouch: true,
   });
   await page.addInitScript(() => localStorage.setItem("marketlab.guide", "done"));
-  /** The frame, from `top` (page px) down, at the page's full width. */
-  const crop = async (top) => {
+  /**
+   * The frame, from `top` (viewport px) down, at the page's full width. It ends
+   * on a row boundary: the content stops at the lowest line that no row inside
+   * `scope` crosses, and the strip under it is painted the colour behind that
+   * row, so no row is cut in half and every frame keeps the same size.
+   */
+  const crop = async (top, scope) => {
     const y = await page.evaluate((top) => top + window.scrollY, top);
-    return page.screenshot({
-      type: "png",
-      fullPage: true,
-      clip: { x: 0, y, width: PHONE.width, height: PHONE.height },
-    });
+    const bottom = y + PHONE.height;
+    const end = await scope.evaluate(rowBoundary, { top: y, limit: bottom, rows: ROWS });
+    if (end.y < bottom) {
+      await page.evaluate(
+        ({ from, to, color }) => {
+          const cover = document.createElement("div");
+          cover.id = "tour-crop-cover";
+          cover.style.cssText = `position:absolute;left:0;right:0;top:${String(from)}px;height:${String(to - from)}px;background:${color};z-index:2147483647`;
+          document.body.append(cover);
+        },
+        { from: end.y, to: bottom, color: end.color },
+      );
+    }
+    try {
+      return await page.screenshot({
+        type: "png",
+        fullPage: true,
+        clip: { x: 0, y, width: PHONE.width, height: PHONE.height },
+      });
+    } finally {
+      await page.evaluate(() => document.getElementById("tour-crop-cover")?.remove());
+    }
   };
   const shots = {};
 
@@ -192,7 +228,7 @@ async function renderPhoneTour(browser) {
   await page.waitForTimeout(1_500);
   const ticket = page.getByRole("region", { name: "Place an order" });
   await ticket.scrollIntoViewIfNeeded();
-  shots.terminal = await crop((await ticket.boundingBox()).y);
+  shots.terminal = await crop((await ticket.boundingBox()).y, page.locator("main"));
 
   // The inspector fills a phone's screen; the crop is its top: the request path.
   await page.evaluate(() => window.scrollTo(0, 0));
@@ -203,7 +239,8 @@ async function renderPhoneTour(browser) {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   });
   await page.waitForTimeout(500);
-  shots.inspector = await crop((await inspector.boundingBox()).y);
+  // Only the inspector's own rows: the terminal under it is covered.
+  shots.inspector = await crop((await inspector.boundingBox()).y, inspector);
 
   // The replay's verdict and the replayed chart under it, below the header.
   await page.goto(`${baseUrl}/replay`);
@@ -211,10 +248,46 @@ async function renderPhoneTour(browser) {
     .getByText(/Your browser replayed [\d,]+ engine commands/)
     .waitFor({ timeout: 120_000 });
   await page.waitForTimeout(1_000);
-  shots.replay = await crop((await page.getByRole("banner").boundingBox()).height);
+  shots.replay = await crop(
+    (await page.getByRole("banner").boundingBox()).height,
+    page.locator("body"),
+  );
 
   await writeWebp(browser, shots, PHONE_WIDTHS, "-phone");
   await page.close();
+}
+
+/**
+ * Runs in the page, on `root`. The lowest line (page px) between `top` and
+ * `limit` that no row inside `root` crosses (`limit` itself if none does), and
+ * the background colour behind the row that ends there. Rows sit back to back at
+ * fractional offsets, so the candidates are the rows' own bottom edges.
+ */
+function rowBoundary(root, { top, limit, rows }) {
+  const boxes = [];
+  for (const el of root.querySelectorAll(rows)) {
+    const b = el.getBoundingClientRect();
+    // Not drawn: hidden elements, and 1 px screen-reader-only text.
+    if (b.width < 2 || b.height < 2) continue;
+    boxes.push({ el, top: b.top + window.scrollY, bottom: b.bottom + window.scrollY });
+  }
+  const crosses = (y) => boxes.some((b) => b.top < y - 0.5 && b.bottom > y + 0.5);
+  const candidates = [limit, ...boxes.map((b) => b.bottom)]
+    .filter((y) => y > top && y <= limit)
+    .sort((a, b) => b - a);
+  const y = candidates.find((line) => !crosses(line));
+  if (y === undefined)
+    throw new Error(`No row boundary between ${String(top)} and ${String(limit)}`);
+  if (y === limit) return { y, color: "transparent" };
+  // The outermost row ending on the line; the strip below takes its container's background.
+  const last = boxes
+    .filter((b) => Math.abs(b.bottom - y) < 0.5)
+    .sort((a, b) => b.bottom - b.top - (a.bottom - a.top))[0];
+  for (let node = last?.el.parentElement ?? root; node; node = node.parentElement) {
+    const color = getComputedStyle(node).backgroundColor;
+    if (color !== "rgba(0, 0, 0, 0)" && color !== "transparent") return { y, color };
+  }
+  return { y, color: getComputedStyle(document.body).backgroundColor };
 }
 
 /**

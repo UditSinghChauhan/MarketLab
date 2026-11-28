@@ -98,11 +98,23 @@ test("the landing page tour shows each screen's real screenshot", async ({ page 
   ] as const) {
     await tour.getByRole("tab", { name: new RegExp(tab) }).click();
     const image = tour.getByRole("tabpanel").getByRole("img");
-    await expect(image).toHaveAttribute("src", `/tour/${file}-1120.webp`);
+    await expect(image).toHaveAttribute("src", `/tour/${file}-1280.webp`);
     // Decoded, so the file exists in the build and is a real image.
     await expect
       .poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth))
       .toBeGreaterThan(0);
+    // At 1440 px: shown at 90 % or more of the product's real size (its width
+    // attribute, in CSS px), wider than the text column and centred on the page.
+    const shown = await image.evaluate((img: HTMLImageElement) => {
+      const box = img.getBoundingClientRect();
+      return {
+        scale: img.clientWidth / Number(img.getAttribute("width")),
+        left: box.left,
+        right: document.documentElement.clientWidth - box.right,
+      };
+    });
+    expect(shown.scale).toBeGreaterThanOrEqual(0.9);
+    expect(Math.abs(shown.left - shown.right)).toBeLessThan(1);
   }
 });
 
