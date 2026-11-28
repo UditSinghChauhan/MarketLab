@@ -82,7 +82,10 @@ export function HeroDemo() {
   };
 
   return (
-    <div className="dark-ui overflow-hidden rounded-xl border border-line bg-surface text-text shadow-card">
+    <div
+      data-hero-card
+      className="dark-ui overflow-hidden rounded-xl border border-line bg-surface text-text shadow-card"
+    >
       <div className="flex items-center justify-between border-b border-line px-4 py-3">
         <div>
           <div className="flex items-baseline gap-2">
@@ -144,31 +147,46 @@ export function HeroDemo() {
                   />
                 </div>
               )}
+              {/* Over the bottom of the book, not in the footer: an error can run to
+                  several lines, and the footer keeps one height. */}
+              {error && (
+                <p
+                  role="alert"
+                  className="absolute inset-x-0 bottom-0 border-t border-line bg-surface px-4 py-3 text-xs text-muted"
+                >
+                  {error}
+                </p>
+              )}
             </>
           )}
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
+      {/* One fixed height in both states (a 36 px control, 12 px above and below, and
+          the border), so opening the trace never moves or resizes the card. The text
+          beside the control wraps to at most three lines, even at 320 px. */}
+      <div className="flex h-[61px] items-center justify-between gap-3 border-t border-line px-4">
         {result ? (
           <>
-            <span className="text-xs text-muted">That order is in your guest account now.</span>
+            <span className="min-w-0 text-xs text-muted">
+              That order is in your guest account now.
+            </span>
             <Link
               to={`/terminal/${SYMBOL}`}
-              className="text-sm font-medium text-accent hover:underline"
+              className="shrink-0 text-sm font-medium text-accent hover:underline"
             >
               Continue in the terminal
             </Link>
           </>
         ) : (
           <>
-            <span className="text-xs text-muted">{error ?? "Play money, no signup."}</span>
+            <span className="min-w-0 text-xs text-muted">Play money, no signup.</span>
             <button
               ref={buyRef}
               type="button"
               onClick={() => void tryOrder()}
               disabled={pending || market.status !== "live"}
-              className="h-9 rounded-md bg-bid px-4 text-sm font-semibold text-bg disabled:opacity-50"
+              className="h-9 shrink-0 rounded-md bg-bid px-4 text-sm font-semibold text-bg disabled:opacity-50"
             >
               {pending ? "Placing order" : "Buy 5 shares at market"}
             </button>

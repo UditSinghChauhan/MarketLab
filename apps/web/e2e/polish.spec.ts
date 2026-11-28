@@ -352,17 +352,41 @@ test.describe("accessibility (axe)", () => {
 });
 
 test.describe("layout stability", () => {
-  for (const path of ["/", "/terminal/ORBT"]) {
-    test(`nothing shifts while ${path} loads`, async ({ page }) => {
-      const shift = await trackLayoutShift(page);
-      await page.goto(path);
-      await expect(
-        path === "/"
-          ? page.getByText("Live order book", { exact: true })
-          : page.getByRole("img", { name: /Price chart/ }),
-      ).toBeVisible();
-      await page.waitForTimeout(1_500);
-      expect(await shift()).toBeLessThan(0.01);
-    });
-  }
+  test("nothing shifts while / loads, and the hero card stays put when its trace opens", async ({
+    page,
+  }) => {
+    const shift = await trackLayoutShift(page);
+    await page.goto("/");
+    await expect(page.getByText("Live order book", { exact: true })).toBeVisible();
+    await page.waitForTimeout(1_500);
+    expect(await shift()).toBeLessThan(0.01);
+
+    // The swap follows a click, which the shift score leaves out, so measure the card:
+    // its top on the page and its height, with the book and with the trace.
+    const card = page.locator("[data-hero-card]");
+    const measure = () =>
+      card.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return { top: box.top + window.scrollY, height: box.height };
+      });
+    // From lg the card is centred beside the pitch; on a phone it sits below it.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const buy = page.getByRole("button", { name: "Buy 5 shares at market" });
+      await expect(buy).toBeEnabled();
+      const book = await measure();
+      await buy.click();
+      await expect(page.getByText(/What the exchange did with ord_\d+/)).toBeVisible();
+      expect(await measure(), `at ${String(width)} px`).toEqual(book);
+      await page.getByRole("button", { name: "Back to the book" }).click();
+    }
+  });
+
+  test("nothing shifts while /terminal/ORBT loads", async ({ page }) => {
+    const shift = await trackLayoutShift(page);
+    await page.goto("/terminal/ORBT");
+    await expect(page.getByRole("img", { name: /Price chart/ })).toBeVisible();
+    await page.waitForTimeout(1_500);
+    expect(await shift()).toBeLessThan(0.01);
+  });
 });
