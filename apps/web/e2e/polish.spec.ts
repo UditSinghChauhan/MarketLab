@@ -106,6 +106,26 @@ test("the landing page tour shows each screen's real screenshot", async ({ page 
   }
 });
 
+test("at 768 px the architecture diagram is stacked and doesn't scroll sideways", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.goto("/");
+  const figure = page.getByRole("figure", { name: /How an order moves through the system/ });
+  await figure.scrollIntoViewIfNeeded();
+  await expect(
+    figure.getByRole("paragraph").filter({ hasText: /^Matching engine$/ }),
+  ).toBeVisible();
+  await expect(figure.getByRole("img", { name: /^Architecture:/ })).toBeHidden();
+  // The diagram's box, and everything inside it, fits its width.
+  const overflowing = await figure.evaluate((el) =>
+    [el, ...el.querySelectorAll("*")]
+      .filter((node) => node.scrollWidth > node.clientWidth + 1 && node.clientWidth > 0)
+      .map((node) => node.outerHTML.slice(0, 80)),
+  );
+  expect(overflowing).toEqual([]);
+});
+
 test("the landing page ends with a way into the product", async ({ page }) => {
   await page.goto("/");
   const close = page.getByRole("region", { name: "Place an order and watch where it goes." });
