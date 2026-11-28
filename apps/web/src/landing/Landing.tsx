@@ -93,7 +93,7 @@ export function Landing() {
           {/* Two shared rows (labels, values), so the values sit on one baseline however the labels wrap. */}
           <dl className="mt-12 grid max-w-lg grid-cols-3 grid-rows-[auto_auto] gap-x-6 gap-y-1 border-t border-line pt-6 lg:col-start-1 lg:row-start-3">
             <Stat
-              label="Bot command, median"
+              label="Median bot command"
               value={h ? duration(h.engine.bots.p50Us) : "—"}
               note="The simulated traders' commands: mostly quotes and cancels that never trade. A visitor's own order takes longer; the engine inspector shows both."
             />

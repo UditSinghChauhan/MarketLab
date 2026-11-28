@@ -57,10 +57,17 @@ const SCREENS: readonly Screen[] = [
   },
 ];
 
-const WIDTHS = [1120, 2240] as const;
+/**
+ * Each desktop screenshot is the whole 1280 × 800 product, at 1x and 2x. From
+ * 1330 px the frame widens past the text column, 64 px each side, to 1232 px:
+ * 96 % of the product's real size, so its text stays readable. Narrower, it
+ * fills the column.
+ */
+const FRAME = { width: 1280, height: 800 } as const;
+const WIDTHS = [FRAME.width, FRAME.width * 2] as const;
 const srcSet = (key: Screen["key"]) =>
   WIDTHS.map((w) => `/tour/${key}-${String(w)}.webp ${String(w)}w`).join(", ");
-const SIZES = "(min-width: 1152px) 1104px, calc(100vw - 48px)";
+const SIZES = "(min-width: 1330px) 1232px, (min-width: 1152px) 1104px, calc(100vw - 48px)";
 
 /**
  * On a phone the whole terminal would be too small to read, so each screen has
@@ -185,7 +192,7 @@ export function ProductTour() {
           className="mt-6 md:mt-8"
         >
           <p className="mb-5 text-sm leading-relaxed text-muted md:hidden">{screen.summary}</p>
-          <div className="dark-ui overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+          <div className="dark-ui overflow-hidden rounded-xl border border-line bg-surface shadow-card min-[1330px]:-mx-16">
             {/* Fixed aspect ratios (16:10, or 2:3 for the phone crop), so nothing below
                 moves while the image loads. The inner hairline keeps the screenshot's
                 dark edge from running into the shadow. */}
@@ -201,8 +208,8 @@ export function ProductTour() {
                 src={`/tour/${screen.key}-${String(WIDTHS[0])}.webp`}
                 srcSet={srcSet(screen.key)}
                 sizes={SIZES}
-                width={1280}
-                height={800}
+                width={FRAME.width}
+                height={FRAME.height}
                 loading="lazy"
                 decoding="async"
                 alt={phone ? screen.phoneAlt : screen.alt}

@@ -1,7 +1,5 @@
 /** System diagram: how a request, the market stream and a verified replay move through MarketLab. */
 
-import { useScrollFade } from "../ui/useScrollFade";
-
 const BOX = "fill-[var(--surface)] stroke-[var(--line)]";
 
 function Box({
@@ -116,12 +114,12 @@ function Edge({ step, label }: { step?: number; label: string }) {
 }
 
 /**
- * Below 768 px the diagram is drawn top to bottom in HTML, so it fits the
+ * Below 1024 px the diagram is drawn top to bottom in HTML, so it fits the
  * screen and wraps its words instead of scrolling sideways.
  */
 function StackedDiagram() {
   return (
-    <div className="md:hidden">
+    <div className="lg:hidden">
       <Node
         title="Browser"
         lines={["Landing page", "Trading terminal", "Engine inspector", "Replay in a Web Worker"]}
@@ -169,7 +167,6 @@ function StackedDiagram() {
 }
 
 export function Architecture() {
-  const { attach: attachScroller, style: scrollerFade } = useScrollFade();
   return (
     <figure className="mt-20">
       <figcaption className="mb-6">
@@ -180,18 +177,12 @@ export function Architecture() {
       </figcaption>
       <div className="rounded-lg border border-line bg-surface p-4">
         <StackedDiagram />
-        <div
-          ref={attachScroller}
-          style={scrollerFade}
-          // Scrollable below 1008 px, so it must be reachable by keyboard.
-          tabIndex={0}
-          role="region"
-          aria-label="Architecture diagram"
-          className="hidden overflow-x-auto md:block"
-        >
+        {/* From 1024 px the box is at least ~925 px wide, so the drawing scales to fit
+            instead of scrolling. */}
+        <div className="hidden lg:block">
           <svg
             viewBox="0 0 1060 400"
-            className="w-full min-w-[960px]"
+            className="w-full"
             role="img"
             aria-label="Architecture: the browser sends orders over HTTP and receives market data over server-sent events. The API validates and authenticates, then the engine host's single writer first appends the command to the PostgreSQL command log and then applies it to the in-memory matching engine. The host also stores hashed engine snapshots in PostgreSQL; on startup it restores the latest snapshot and replays the rest of the log. For verified replay, the browser downloads the command log, replays it in a Web Worker and compares its state hash with the server's."
           >
