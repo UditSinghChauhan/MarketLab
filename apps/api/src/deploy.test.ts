@@ -454,6 +454,18 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect((await health(restarted.base)).status).toBe(200);
   }, 60_000);
 
+  it("refuses to start on a pooled connection, at once and saying why", async () => {
+    db = await createDatabase(admin);
+    // Never resolved or connected to: the check comes first.
+    const pooled = "postgresql://user:secret@ep-cool-name-a1b2c3d4-pooler.example.invalid/db";
+    const server = await startServer({ databaseUrl: pooled, ready: false });
+    servers.push(server);
+    const exit = await exitWithin(server, 5_000);
+    expect(exit.code, describeExit(exit, server.output())).toBe(1);
+    expect(server.output()).toMatch(/pooler.*direct/i);
+    expect(server.output()).not.toContain("secret");
+  }, 60_000);
+
   it("stops at once if signalled while still waiting for the lock", async () => {
     db = await createDatabase(admin);
     await holdLock(db.url);

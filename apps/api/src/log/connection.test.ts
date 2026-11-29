@@ -1,7 +1,7 @@
 import pg from "pg";
 import { describe, expect, it } from "vitest";
 
-import { ConnectionStringError, connectionOptions } from "./connection.js";
+import { ConnectionStringError, assertDirectConnection, connectionOptions } from "./connection.js";
 
 const NEON =
   "postgresql://app_owner:s3cret@ep-cool-name-a1b2c3d4.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require";
@@ -83,6 +83,33 @@ describe("connectionOptions", () => {
 // Against a real server with TLS enabled, reached as "localhost". The CI service
 // has no TLS, so this runs where TEST_DATABASE_TLS_URL points at one.
 const tlsUrl = process.env.TEST_DATABASE_TLS_URL;
+describe("assertDirectConnection", () => {
+  it("refuses Neon's pooled endpoint: handovers need LISTEN and a session-level lock", () => {
+    const pooled =
+      "postgresql://user:secret@ep-cool-name-a1b2c3d4-pooler.ap-southeast-1.aws.neon.tech/db?sslmode=require";
+    expect(() => {
+      assertDirectConnection(pooled);
+    }).toThrow(ConnectionStringError);
+    expect(() => {
+      assertDirectConnection(pooled);
+    }).toThrow(/pooler.*direct/i);
+    expect(() => {
+      assertDirectConnection(pooled);
+    }).not.toThrow(/secret/);
+  });
+
+  it("accepts the direct endpoint and a local database", () => {
+    for (const url of [
+      "postgresql://user:secret@ep-cool-name-a1b2c3d4.ap-southeast-1.aws.neon.tech/db?sslmode=require",
+      "postgres://marketlab:marketlab@localhost:5432/marketlab",
+    ]) {
+      expect(() => {
+        assertDirectConnection(url);
+      }).not.toThrow();
+    }
+  });
+});
+
 describe.skipIf(!tlsUrl)("connectionOptions against a TLS server", () => {
   const withParams = (params: string) => `${tlsUrl ?? ""}?${params}`;
   const connect = async (url: string) => {
