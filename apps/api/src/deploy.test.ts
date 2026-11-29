@@ -373,6 +373,58 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect((await exitWithin(next, 10_000)).code).toBe(0);
   }, 60_000);
 
+  it("a superseded instance lets go of the lock it retook to check the log", async () => {
+    // Both instances idle: the old one wakes first, retakes the free lock,
+    // finds the new one's entries and stands down. It must not keep the lock,
+    // or the new one could never write again.
+    db = await createDatabase(admin);
+    const old = await start({ IDLE_AFTER_MS: "1500" });
+    await old.waitFor("log_suspended", 10_000);
+    const next = await start({ IDLE_AFTER_MS: "1500" });
+    const token = await openGuest(next.base); // the new instance writes
+    await next.waitFor("log_suspended", 10_000);
+    expect(await writerLockHolders(db.url)).toBe(0);
+
+    expect((await fetch(`${old.base}/api/session`, { method: "POST" })).status).toBe(503);
+    await old.waitFor("persistence_failed");
+    expect(await writerLockHolders(db.url)).toBe(0);
+
+    // The new instance wakes and writes as usual.
+    expect(await placeOrder(next.base, token, 1)).toBe(201);
+    expect((await health(next.base)).status).toBe(200);
+  }, 60_000);
+
+  it("exits with code 1 once its successor is gone, so the platform restarts it", async () => {
+    db = await createDatabase(admin);
+    const old = await start({ SUCCESSOR_CHECK_MS: "500" });
+    const next = await start();
+    await old.waitFor("handover_completed");
+
+    // While the successor holds the lock, the old instance only waits.
+    await sleep(2_000);
+    expect(old.child.exitCode).toBeNull();
+    expect(old.events.map((e) => e.event)).not.toContain("successor_lost");
+    expect(await writerLockHolders(db.url)).toBe(1); // checking never takes it
+
+    // The successor dies without a shutdown; PostgreSQL frees its lock.
+    next.child.kill("SIGKILL");
+    const killed = Date.now();
+    await next.exited;
+    const exit = await exitWithin(old, 10_000);
+    console.info(`the old instance exited ${String(exit.at - killed)} ms after its successor died`);
+    expect(exit.code, describeExit(exit, old.output())).toBe(1);
+    expect(await old.waitFor("successor_lost")).toMatchObject({ checks: 2, level: 50 });
+    // Two checks 500 ms apart, after the successor's connection closed.
+    expect(exit.at - killed).toBeLessThan(5_000);
+
+    // Restarted, as the platform would, it takes the free lock and serves.
+    const restarted = await start();
+    expect(await restarted.waitFor("replay_verified")).toMatchObject({
+      seq: (await logState(db.url)).head,
+    });
+    expect((await health(restarted.base)).status).toBe(200);
+  }, 60_000);
+
   it("stops at once if signalled while still waiting for the lock", async () => {
     db = await createDatabase(admin);
     await holdLock(db.url);

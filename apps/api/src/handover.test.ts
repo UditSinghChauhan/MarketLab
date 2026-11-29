@@ -27,7 +27,7 @@ import {
   type HostOptions,
 } from "./host.js";
 import { INSTRUMENTS } from "./instruments.js";
-import { PostgresLog, type Connector, type Queryable } from "./log/postgres.js";
+import { PostgresLog, writerLockHeld, type Connector, type Queryable } from "./log/postgres.js";
 import {
   LockHeldError,
   LockWaitTimeoutError,
@@ -35,6 +35,7 @@ import {
   type HandoverOutcome,
 } from "./log/types.js";
 import { StreamHub } from "./stream.js";
+import { watchSuccessor } from "./successor.js";
 import { CountingLog, buy, clock, hostOptions, pgliteLog, testConfig } from "./test/fixtures.js";
 import {
   createDatabase,
@@ -328,6 +329,43 @@ describe("handover on PostgreSQL (PGlite)", () => {
     expect(restarted.exchange.stateHash()).toBe(a.host.exchange.stateHash());
   }, 60_000);
 
+  it("a superseded host notices that its successor is gone: the lock free on two checks in a row", async () => {
+    const { log, db } = await pgliteLog();
+    const a = await instance(log);
+    await a.beat(IDLE_AFTER_MS + TICK_MS); // A suspends its log
+    const bLog = await PostgresLog.open(db);
+    const b = await instance(bLog, a.time.now());
+    await b.host.openGuest(); // B writes
+    a.host.watch(() => 1);
+    await a.beat(TICK_MS); // A wakes and finds B's entry
+    expect(a.host.superseded).toBe(true);
+
+    const checks: boolean[] = [];
+    const onLost = vi.fn();
+    const watch = watchSuccessor({
+      lockHeld: async () => {
+        const held = await writerLockHeld(db);
+        checks.push(held);
+        return held;
+      },
+      everyMs: 20,
+      onLost,
+    });
+    await eventually(() => Promise.resolve(checks.length >= 5), 5_000, "five checks");
+    expect(checks.every(Boolean)).toBe(true); // B holds it; A let go of its own
+    expect(onLost).not.toHaveBeenCalled();
+
+    await bLog.suspend(); // B is gone: nothing holds the lock
+    await eventually(() => Promise.resolve(onLost.mock.calls.length > 0), 5_000, "onLost");
+    expect(checks.slice(-2)).toEqual([false, false]);
+    expect(onLost).toHaveBeenCalledWith(2);
+    const after = checks.length;
+    await sleep(100);
+    expect(checks.length).toBe(after); // it stopped checking
+    expect(onLost).toHaveBeenCalledOnce();
+    watch.stop();
+  }, 60_000);
+
   it("ignores a request while the log is suspended: the lock is already free", async () => {
     const log = new AskedLog();
     const a = await instance(log);
@@ -339,6 +377,57 @@ describe("handover on PostgreSQL (PGlite)", () => {
     });
     expect(log.handOvers).toBe(0);
     expect(a.host.handingOver).toBe(false);
+  });
+});
+
+describe("watchSuccessor", () => {
+  /** A watcher fed one answer per check; resolves once `answers` are used up. */
+  function feed(answers: (boolean | Error)[]) {
+    const onLost = vi.fn();
+    const onError = vi.fn();
+    let used = 0;
+    let finish = (): void => undefined;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const watch = watchSuccessor({
+      lockHeld: () => {
+        const answer = answers[used] ?? true;
+        used += 1;
+        if (used >= answers.length) setTimeout(finish, 20);
+        return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+      },
+      everyMs: 1,
+      onLost: (checks) => {
+        onLost(checks);
+        finish();
+      },
+      onError,
+    });
+    void done.then(() => {
+      watch.stop();
+    });
+    return { done, onLost, onError };
+  }
+
+  it("needs two free checks in a row: a held one in between starts again", async () => {
+    const { done, onLost } = feed([false, true, false, true, false, true]);
+    await done;
+    expect(onLost).not.toHaveBeenCalled();
+  });
+
+  it("counts a failed check as not free, and says so", async () => {
+    const failure = new Error("connection refused");
+    const { done, onLost, onError } = feed([false, failure, false, true]);
+    await done;
+    expect(onLost).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(failure);
+  });
+
+  it("fires once after two free checks", async () => {
+    const { done, onLost } = feed([true, false, false]);
+    await done;
+    expect(onLost).toHaveBeenCalledExactlyOnceWith(2);
   });
 });
 
