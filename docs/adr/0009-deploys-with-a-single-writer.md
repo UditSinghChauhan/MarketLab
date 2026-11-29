@@ -15,8 +15,9 @@ while it writes the command log (ADR 0004), and releases it only while the
 exchange is idle (ADR 0007).
 
 A Render deploy overlaps two processes. This design assumes the following
-platform behaviour. Items 1 and 2 have since been seen in production; item 3
-has not (see "Production record, 2026-11-29"):
+platform behaviour. Items 1 and 2 have since been seen in production. Item 3
+turned out different: the old instance stops at the switch, not 60 seconds
+later (see "Production record, 2026-11-29"):
 
 1. Render starts the new instance while the old one keeps serving.
 2. It routes traffic to the new instance only once `/api/health` answers 200,
@@ -197,9 +198,9 @@ fails, rather than run an instance that could never hand over.
   Render that is about 20 seconds of `503`, plus the restart. It does not take
   the lock back itself: a dead successor and a live one that has gone idle
   both leave the lock free. A successor goes idle only after five minutes
-  without a stream or an order, and the old instance is assumed to get
-  `SIGTERM` 60 seconds after the switch, so an idle successor should not meet
-  a superseded instance that is still running. If it does, the restarted
+  without a stream or an order, and the old instance stops at the switch
+  (observed in production), so an idle successor should not meet a
+  superseded instance that is still running. If it does, the restarted
   instance takes the free lock and the successor stands down when it wakes:
   one writer still, but on the older build until the next deploy.
 - **A superseded instance kept a lock it had retaken.** Waking from idle,
@@ -219,8 +220,10 @@ fails, rather than run an instance that could never hand over.
   it is. Each deploy's instances share a hostname segment
   (`srv-…-hibernate-<hash>-<id>`) that changes on every deploy, even of the
   same commit. Now `lock_waiting` and `application_name` also name the
-  commit. Settling it needs a deliberately failed deploy. Until then no guard
-  is added, because the right guard depends on the answer.
+  commit. No experiment is run on production to settle it: the instance name
+  in `lock_waiting` and `engine_ready` will answer it at the next real failed
+  deploy. Until then no guard is added, because the right guard depends on
+  the answer.
 - **An old instance from before handovers.** It never hears the request, so
   the new instance waits until `LOCK_WAIT_MS` as before. Production was moved
   off such an instance with a second service (see "Production record,
@@ -246,11 +249,13 @@ quiet.**
   measured below: 0.7–1.4 seconds in the first measurement, 0.16 seconds in
   the second, on the same kind of setup. Most of the first was the new
   instance building its HTTP app after the replay. The handover itself takes
-  20–200 ms. The second part is Render's health-check interval and switch,
-  which has not been measured. Until the switch, API requests that still
-  reach the old instance get `503` `handing_over` in milliseconds, while pages
-  load as usual. The web app shows "reconnecting" for streams, and retries an
-  order once.
+  20–200 ms. The second part is Render's health-check interval and switch.
+  In the first production handover the whole window was about 6 seconds:
+  2.8 s until the new instance was ready, then about 3 s until Render
+  switched (see "Production record, 2026-11-29"). Until the switch, API
+  requests that still reach the old instance get `503` `handing_over` in
+  milliseconds, while pages load as usual. The web app shows "reconnecting"
+  for streams, and retries an order once.
 - **Bot ticks** are no longer lost on a deploy: the old instance logs them
   before letting go.
 - **The waiting instance keeps one database connection open** until it holds
@@ -308,21 +313,39 @@ From Render's logs and events. Times are IST.
   it is still waiting for the lock (it answers `503` "starting").
   `marketlab-app` uses `/api/health`.
 
+The first deploy from `main` after `503fa4d` (`fa0a4bc`, #35, at 20:51) did
+not hand over. The free plan had put the service to sleep: the last
+instance's last line was at 20:30, after `log_suspended` at 20:16. The new
+instance found the lock free (`lock_acquired`, `waitedMs: 27`) and replayed 0
+entries from seq 892.
+
+**The first handover** came with the deploy of #36, with a page open:
+
+| Time (IST)   | Instance | Event                                                                  |
+| ------------ | -------- | ---------------------------------------------------------------------- |
+| 23:34:42.745 | old      | `handover_started`                                                     |
+| 23:34:42.792 | new      | `lock_acquired`, waited 47 ms                                          |
+| 23:34:42.839 | old      | `handover_completed`, 94 ms after starting (seq 919, hash `640d19c1…`) |
+| 23:34:43.140 | new      | `replay_verified`: 0 entries, same hash                                |
+| 23:34:45.536 | new      | `engine_ready`                                                         |
+| about 48.6   | Render   | traffic switched to the new instance                                   |
+| 23:34:51.0   | browser  | the open tab's stream reconnected, with no error page                  |
+
+- **API requests were refused for about 6 seconds**, from `handover_started`
+  to the switch. Pages stayed up throughout.
+- **The old instance stops at the switch.** Its last log line came within a
+  second of it, not 60 seconds later.
+- **`RENDER_INSTANCE_ID` and `RENDER_GIT_COMMIT` are set**, so
+  `application_name` carries the instance and the commit.
+- **The holder's name in `lock_waiting` was empty** only because the old
+  instance's build predates connection naming. From this build on, it names
+  the holder.
+
 Platform behaviour 1 (the new instance starts while the old one serves) and 2
 (traffic switches only to a healthy instance; a failed deploy leaves the old
-one serving) are now observed. Behaviour 3 (`SIGTERM` 60 s after the switch)
-and Render's own 15-minute limit are still assumed: the failed deploys ended
-at our `LOCK_WAIT_MS`, before it.
-
-**Not yet exercised:** a handover between two instances that both have this
-ADR's code. The first deploy from `main` after `503fa4d` (`fa0a4bc`, #35, at
-20:51) did not hand over. The free plan had put the service to sleep: the
-last instance's last line was at 20:30, after `log_suspended` at 20:16. The
-new instance found the lock free (`lock_acquired`, `waitedMs: 27`) and
-replayed 0 entries from seq 892. The next deploy made while the site is in
-use will be the first handover. Watch for `handover_started` and
-`handover_completed` on the old instance, then `lock_acquired`,
-`replay_verified` and `engine_ready` on the new one.
+one serving) are observed. Behaviour 3 is observed to be different: the old
+instance stops at the switch. Render's own 15-minute limit is still assumed:
+the failed deploys ended at our `LOCK_WAIT_MS`, before it.
 
 ## Alternatives considered
 

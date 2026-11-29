@@ -139,7 +139,8 @@ returns the addresses involved.
      Every 2 seconds it asks the old instance for the log (a PostgreSQL
      `NOTIFY`). Every 30 seconds it logs `lock_waiting`, naming who holds the
      lock: `holderApplicationName` (`marketlab/<instance>/<commit>`) and
-     `holderBackendStart`.
+     `holderBackendStart`. The name is empty when the holder runs a build
+     from before #36, which did not name its connections.
   2. The old instance logs `handover_started`. From then on it refuses API
      requests with `503`, code `handing_over` and `Retry-After: 2`. Nothing
      refused was applied, so the web app retries an order once. Pages and
@@ -154,10 +155,14 @@ returns the addresses involved.
 
   Measured locally with production timings, the old instance refuses work for
   0.16–1.4 s before the new one is ready (ADR 0009, Measured). Render's
-  health-check interval and its switch come on top and have not been
-  measured. Until the switch, API requests that reach the old instance get
-  `503` at once. It then waits for its `SIGTERM` and exits with code 0 without
-  writing (`finalFlush: "handed-over"`).
+  health-check interval and its switch come on top. In the first production
+  handover (2026-11-29, ADR 0009, Production record) API requests were
+  refused for about 6 seconds in all: 2.8 s until the new instance was ready
+  and about 3 s until the switch. Pages stayed up, and an open tab
+  reconnected with no error page. Until the switch, API requests that reach
+  the old instance get `503` at once. Render stops the old instance at the
+  switch (its last log line came within a second of it); on `SIGTERM` it
+  exits with code 0 without writing (`finalFlush: "handed-over"`).
 
   - **Moving off a build without handovers.** A build from before #34
     never hears the request, and while anyone has the site open it never
@@ -212,16 +217,19 @@ returns the addresses involved.
     - the new instance starts while the old one keeps serving;
     - traffic does not switch to an instance whose health answers `503`, and
       when the deploy fails the old instance keeps serving;
+    - the old instance stops at the switch (its last log line within a
+      second of it), not 60 seconds later;
+    - `RENDER_INSTANCE_ID` and `RENDER_GIT_COMMIT` are set;
     - resuming a suspended service restarts its last successful deploy;
     - about 10 seconds after a failed deploy, another instance starts and
       waits for the lock for about 15 minutes. Whether it runs the failed
-      build or a fresh copy of the live one is not known.
+      build or a fresh copy of the live one is not known. No experiment is
+      run on production to find out: the instance name in `lock_waiting` and
+      `engine_ready` will answer it at the next real failed deploy.
 
-    Still assumed, not seen: `SIGTERM` to the old instance 60 seconds after
-    the switch, and Render's own 15-minute limit (the failed deploys ended at
-    our `LOCK_WAIT_MS`, before it). A handover between two instances that both
-    have the handover code has not yet run on Render. Maintenance mode is
-    available on paid plans only, so it is not an option on this one.
+    Still assumed, not seen: Render's own 15-minute limit (the failed deploys
+    ended at our `LOCK_WAIT_MS`, before it). Maintenance mode is available on
+    paid plans only, so it is not an option on this one.
 
 - **Rate limits without `CLIENT_IP_HEADER`.** Until it is set, no proxy
   header is trusted, so every visitor arrives with the proxy's address and
