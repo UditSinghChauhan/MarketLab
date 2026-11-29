@@ -1,8 +1,14 @@
 # Render blueprint: one web service runs the API and engine and serves the web app.
 # The database is Neon (PostgreSQL); see DEPLOYMENT.md.
+#
+# The live service (marketlab-app) was created in the Render dashboard, not
+# synced from this Blueprint, so Render does not apply changes made here.
+# Keep its dashboard settings matching this file by hand: the health check
+# path, build and start commands, region, plan and env var keys are the ones
+# that matter.
 services:
   - type: web
-    name: marketlab
+    name: marketlab-app
     runtime: node
     plan: free
     region: singapore

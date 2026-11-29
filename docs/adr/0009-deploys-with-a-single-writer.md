@@ -12,7 +12,8 @@ while it writes the command log (ADR 0004), and releases it only while the
 exchange is idle (ADR 0007).
 
 A Render deploy overlaps two processes. This design assumes the following
-platform behaviour; it has not been checked on a live Render deploy:
+platform behaviour. Items 1 and 2 have since been seen in production; item 3
+has not (see "Production record, 2026-11-29"):
 
 1. Render starts the new instance while the old one keeps serving.
 2. It routes traffic to the new instance only once `/api/health` answers 200,
@@ -175,8 +176,9 @@ transaction-mode pooler keeps neither.
   This was not tested on Render, and how Render treats a live instance whose
   health answers 503 has not been checked.
 - **An old instance from before handovers.** It never hears the request, so
-  the new instance waits until `LOCK_WAIT_MS` as before. This applies to the
-  one deploy that ships this change. After it, every instance answers.
+  the new instance waits until `LOCK_WAIT_MS` as before. Production was moved
+  off such an instance with a second service (see "Production record,
+  2026-11-29", and DEPLOYMENT.md, "Moving off a build without handovers").
 - **A request while the old instance is idle** changes nothing. Its log is
   suspended and the lock is free, so the new instance takes it on its first
   attempt. The old one finds the takeover when it next wakes and stands down,
@@ -227,6 +229,48 @@ in the log exactly once. The new instance's replay hash equals the old one's
 final hash. The old instance refuses orders, guests, replays and streams
 afterwards. An order queued before the request completes on the old instance,
 and one sent during the handover is refused and appears nowhere.
+
+## Production record, 2026-11-29
+
+From Render's logs and events. Times are IST.
+
+- **Every deploy of #30–#34 failed** after `LOCK_WAIT_MS` (840 s). The live
+  instance, `7e0a08c` from #29, predates handovers and released the lock only
+  when idle.
+- **An open page kept it busy.** Its event stream reconnected 2–12 s after
+  each restart (`/api/stream` at 17:57, 18:31 and 18:47), and one page stayed
+  connected from 19:01 onwards. The instance did release the lock while
+  nobody was connected (`log_suspended` at 16:44, 17:45 and 18:30).
+- **`pg_terminate_backend` on its connection did not help.** The process
+  exited, Render restarted it in the same instance within 13 s, and it took
+  the lock again (`lock_acquired`, `waitedMs: 4`).
+- **Suspend then resume did not help.** Resume restarts the last successful
+  deploy (`7e0a08c`), and the open page reconnected 12 s later.
+- **After each failed deploy** (seen four times), another instance started
+  about 10 s later and waited for the lock for about 15 minutes. Whether it
+  ran the failed build or a fresh copy of the live build is not known.
+- **What worked:** a second service, `marketlab-app`, built `503fa4d` and
+  waited for the lock. Suspending the old service released the lock through
+  its normal shutdown. The new service took it 1.3 s later and replayed 0
+  entries from the old instance's final snapshot (seq 870, state hash
+  matched). The old service was then deleted.
+- **The health check path must be set by hand.** A service created in the
+  dashboard has none, and without it Render marks the new service live while
+  it is still waiting for the lock (it answers `503` "starting").
+  `marketlab-app` uses `/api/health`.
+
+Platform behaviour 1 (the new instance starts while the old one serves) and 2
+(traffic switches only to a healthy instance; a failed deploy leaves the old
+one serving) are now observed. Behaviour 3 (`SIGTERM` 60 s after the switch)
+and Render's own 15-minute limit are still assumed: the failed deploys ended
+at our `LOCK_WAIT_MS`, before it.
+
+**Not yet exercised:** a handover between two instances that both have this
+ADR's code. The first deploy from `main` after `503fa4d` is the first one.
+
+- First live handover (to be filled in from its deploy logs): `handover_started` to
+  `handover_completed` _ ms; `handover_completed` to `lock_acquired` _ ms;
+  `lock_acquired` to `engine_ready` _ ms; entries replayed _.
 
 ## Alternatives considered
 

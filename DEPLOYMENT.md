@@ -151,13 +151,41 @@ returns the addresses involved.
   instance get `503` at once. It then waits for its `SIGTERM` and exits with
   code 0 without writing (`finalFlush: "handed-over"`).
 
-  - **The first deploy of this change cannot hand over.** The instance it
-    replaces predates handovers and never hears the request, so this one
-    deploy behaves like the deploys of #30–#33: it fails after `LOCK_WAIT_MS`
-    if anyone has the site open, and the old version keeps serving. Deploy it
-    when nobody has the site open, or retry. Every later deploy hands over.
-  - If the old instance never answers (as above), the new one gives up after
-    `LOCK_WAIT_MS` (14 minutes), exits with code 1, Render reports the deploy
+  - **Moving off a build without handovers.** A build from before #34
+    never hears the request, and while anyone has the site open it never
+    releases the log, so deploying over it fails after `LOCK_WAIT_MS`. Move
+    to a new service instead (done on 2026-11-29, ADR 0009):
+    1. Create a second web service from the new build, with the same settings
+       and environment as the old one. Copy `TOKEN_SECRET` rather than
+       generating a new one, or every guest is signed out. Set the health
+       check path to `/api/health`. The dashboard leaves it empty, and without
+       it Render marks the new service live while it is still waiting for the
+       lock (it answers `503` "starting").
+    2. Let it start. It logs `lock_waiting` and answers `503` "starting".
+    3. Within `LOCK_WAIT_MS` (14 minutes), suspend the old service. Its normal
+       shutdown stores a final snapshot and releases the lock.
+    4. On the new service, confirm `lock_acquired` and then `engine_ready`,
+       and that `/api/health` answers `"status":"ok"`.
+    5. Delete the old service, and update links to its address.
+
+    The obvious alternatives all failed in production:
+    - **Waiting until nobody is connected.** An open page reconnects its
+      event stream within seconds of every restart (2–12 s), and one page
+      stayed connected for about 55 minutes, until the old service was
+      suspended. The old instance did release the lock when
+      nobody was connected, but that cannot be scheduled.
+    - **Ending its connection** (`pg_terminate_backend`). The process exited,
+      Render restarted it in the same instance within 13 seconds, and it took
+      the lock again in 4 ms. ADR 0009 rejects it: the old instance's last
+      writes race the new one's replay, and anything able to terminate other
+      backends could break the single-writer guarantee. Never use it.
+    - **Suspending and resuming the old service.** Resume restarts the last
+      successful deploy, which is the old build, and the open page reconnected
+      12 seconds later.
+
+  - If the old instance never answers (one from before handovers), the new
+    one gives up after `LOCK_WAIT_MS` (14 minutes), exits with code 1, Render
+    reports the deploy
     as failed, and **the old version keeps serving**.
   - If nobody takes the log within 10 seconds of the old instance releasing it
     (the new instance died while starting), the old instance takes it back and
@@ -165,10 +193,20 @@ returns the addresses involved.
   - If the new instance takes the log and then dies before it serves, the old
     instance has already stood down: the site answers `503` until a process
     is restarted. See ADR 0009, "What can still go wrong".
-  - Render's sequence here (traffic switches once health is 200, a 15-minute
-    limit for that, and `SIGTERM` to the old instance 60 seconds after the
-    switch) is a platform assumption the design relies on, not something
-    verified on a live deploy.
+  - **Render's behaviour.** Seen in production on 2026-11-29:
+    - the new instance starts while the old one keeps serving;
+    - traffic does not switch to an instance whose health answers `503`, and
+      when the deploy fails the old instance keeps serving;
+    - resuming a suspended service restarts its last successful deploy;
+    - about 10 seconds after a failed deploy, another instance starts and
+      waits for the lock for about 15 minutes. Whether it runs the failed
+      build or a fresh copy of the live one is not known.
+
+    Still assumed, not seen: `SIGTERM` to the old instance 60 seconds after
+    the switch, and Render's own 15-minute limit (the failed deploys ended at
+    our `LOCK_WAIT_MS`, before it). A handover between two instances that both
+    have the handover code has not yet run on Render. Maintenance mode is
+    available on paid plans only, so it is not an option on this one.
 
 - **Rate limits without `CLIENT_IP_HEADER`.** Until it is set, no proxy
   header is trusted, so every visitor arrives with the proxy's address and
