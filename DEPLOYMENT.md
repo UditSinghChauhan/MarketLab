@@ -28,7 +28,9 @@ Browser ──HTTPS──▶ Render web service (Node 22)
    - The host must **not** contain `-pooler`. `ep-cool-name-a1b2c3d4.ap-southeast-1.aws.neon.tech`
      is the direct endpoint; `ep-cool-name-a1b2c3d4-pooler...` is the pooled one.
      The engine holds a session-level advisory lock to guarantee a single
-     writer, which a transaction-mode pooler cannot keep.
+     writer, and `LISTEN`s for handover requests during deploys. A
+     transaction-mode pooler keeps neither. In production the server refuses
+     to start on a `-pooler` host, or if `LISTEN` fails, and says why.
    - Keep both query parameters. `sslmode=require` makes the server connect over
      TLS and verify Neon's certificate and host name. `channel_binding=require`
      ties the password exchange to that TLS connection.
@@ -118,6 +120,7 @@ returns the addresses involved.
 | `MAX_GUESTS_PER_SESSION` | `500`    | Guest accounts one market session accepts; past it, new visitors get `503` "The demo is full until the market resets". Limits accounts only, not orders, snapshot size or command-log size.                                           |
 | `LOCK_WAIT_MS`           | `840000` | How long a starting instance waits for the previous one to hand over the command log before exiting with code 1. A backstop for an instance that never answers. At most 900000: Render's 15-minute limit, assumed, not verified live. |
 | `SHUTDOWN_DEADLINE_MS`   | `20000`  | Longest a graceful shutdown may take before the process exits with code 1. At most 29000, below Render's 30-second kill.                                                                                                              |
+| `SUCCESSOR_CHECK_MS`     | `10000`  | How often an instance that handed over the command log checks that its successor still holds it; free twice in a row, it exits with code 1 to restart. Only the test suite lowers it.                                                 |
 | `IDLE_AFTER_MS`          | `300000` | Milliseconds without stream clients or activity before the engine suspends its log. Only the test suite lowers it.                                                                                                                    |
 | `RATE_LIMIT_SCALE`       | `1`      | Multiplies every rate limit. Only the test suite raises it.                                                                                                                                                                           |
 | `PORT`                   | `8080`   | Render sets this automatically.                                                                                                                                                                                                       |
@@ -134,9 +137,13 @@ returns the addresses involved.
   1. The new instance listens at once and answers `/api/health` with
      `503 {"status":"starting","reason":"waiting for the previous instance"}`.
      Every 2 seconds it asks the old instance for the log (a PostgreSQL
-     `NOTIFY`) and logs `lock_waiting` every 30 seconds.
-  2. The old instance logs `handover_started`. From then on it refuses new
-     work with `503` and `Retry-After: 2`, and its health answers `503`
+     `NOTIFY`). Every 30 seconds it logs `lock_waiting`, naming who holds the
+     lock: `holderApplicationName` (`marketlab/<instance>/<commit>`) and
+     `holderBackendStart`.
+  2. The old instance logs `handover_started`. From then on it refuses API
+     requests with `503`, code `handing_over` and `Retry-After: 2`. Nothing
+     refused was applied, so the web app retries an order once. Pages and
+     assets are still served. Its health answers `503`
      `"stopping"`. It finishes the orders already queued (each is logged
      before its `201`), logs the pending ticks, stores a snapshot, ends its
      event streams (browsers show "reconnecting" and retry) and releases the
@@ -146,10 +153,11 @@ returns the addresses involved.
      Render then switches traffic to it.
 
   Measured locally with production timings, the old instance refuses work for
-  0.7–1.4 s before the new one is ready. Render's health-check interval and its switch come on top
-  and have not been measured. Until the switch, requests that reach the old
-  instance get `503` at once. It then waits for its `SIGTERM` and exits with
-  code 0 without writing (`finalFlush: "handed-over"`).
+  0.16–1.4 s before the new one is ready (ADR 0009, Measured). Render's
+  health-check interval and its switch come on top and have not been
+  measured. Until the switch, API requests that reach the old instance get
+  `503` at once. It then waits for its `SIGTERM` and exits with code 0 without
+  writing (`finalFlush: "handed-over"`).
 
   - **Moving off a build without handovers.** A build from before #34
     never hears the request, and while anyone has the site open it never
@@ -185,14 +193,21 @@ returns the addresses involved.
 
   - If the old instance never answers (one from before handovers), the new
     one gives up after `LOCK_WAIT_MS` (14 minutes), exits with code 1, Render
-    reports the deploy
-    as failed, and **the old version keeps serving**.
+    reports the deploy as failed, and **the old version keeps serving**.
   - If nobody takes the log within 10 seconds of the old instance releasing it
     (the new instance died while starting), the old instance takes it back and
     carries on serving, logging `handover_abandoned` as a warning.
   - If the new instance takes the log and then dies before it serves, the old
-    instance has already stood down: the site answers `503` until a process
-    is restarted. See ADR 0009, "What can still go wrong".
+    instance has already stood down. It checks every 10 seconds whether
+    anyone holds the lock. Free twice in a row, it logs `successor_lost` (an
+    error) and exits with code 1. Render restarts it, and it takes the lock
+    and replays. Expect about 20 seconds of `503` plus the restart. See ADR
+    0009, "What can still go wrong".
+  - **Why hasn't the old instance let go?** `/api/health` shows `watchers`
+    (open event streams; while any is open it never goes idle) and `idleInS`
+    (seconds until it would go idle and release the log; `null` while
+    watched). The waiting instance's `lock_waiting` names the holder, and in
+    the database `pg_stat_activity.application_name` does the same.
   - **Render's behaviour.** Seen in production on 2026-11-29:
     - the new instance starts while the old one keeps serving;
     - traffic does not switch to an instance whose health answers `503`, and

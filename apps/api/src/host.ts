@@ -450,6 +450,22 @@ export class EngineHost {
     return this.watchers() > 0 || this.now() - this.lastActivityAt < idleAfter;
   }
 
+  /** Stream clients watching now. */
+  get watcherCount(): number {
+    return this.watchers();
+  }
+
+  /**
+   * Milliseconds until the host would go idle and release its log (ADR 0007):
+   * null while anyone watches, since it never goes idle then; 0 once it is
+   * idle (it suspends at the next beat of the clock).
+   */
+  get idleInMs(): number | null {
+    if (this.watchers() > 0) return null;
+    const idleAfter = this.options.idleAfterMs ?? IDLE_AFTER_MS;
+    return Math.max(0, idleAfter - (this.now() - this.lastActivityAt));
+  }
+
   /**
    * One beat of the market clock, in the write queue: the market always
    * ticks. While active, ticks are flushed every 30 seconds and snapshots

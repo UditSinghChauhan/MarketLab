@@ -6,6 +6,8 @@ export class ApiRequestError extends Error {
     readonly code: string,
     message: string,
     readonly body: unknown,
+    /** The response's `Retry-After`, in milliseconds, when it gave a number of seconds. */
+    readonly retryAfterMs: number | null = null,
   ) {
     super(message);
     this.name = "ApiRequestError";
@@ -62,5 +64,12 @@ export async function api<T>(
   const message = isApiError(body)
     ? body.error.message
     : `Request failed (${String(response.status)})`;
-  throw new ApiRequestError(response.status, code, message, body);
+  throw new ApiRequestError(response.status, code, message, body, retryAfterMs(response));
+}
+
+/** `Retry-After` as delay-seconds (the server never sends a date), in milliseconds. */
+function retryAfterMs(response: Response): number | null {
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value || !/^\d+$/.test(value)) return null;
+  return Number(value) * 1000;
 }

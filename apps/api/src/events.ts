@@ -15,6 +15,7 @@ export type LifecycleEvent =
   | "handover_started"
   | "handover_completed"
   | "handover_abandoned"
+  | "successor_lost"
   | "log_suspended"
   | "log_resumed"
   | "snapshot_saved"
@@ -44,6 +45,7 @@ const LEVELS: Record<EventLevel, number> = { info: 30, warn: 40, error: 50 };
 const DEFAULT_LEVEL: Partial<Record<LifecycleEvent, EventLevel>> = {
   lock_waiting: "warn",
   persistence_failed: "error",
+  successor_lost: "error",
   shutdown_deadline_exceeded: "error",
 };
 

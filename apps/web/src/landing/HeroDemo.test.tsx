@@ -27,8 +27,15 @@ const placed: CommandResult = {
 };
 
 const fetchMock = vi.fn<typeof fetch>();
-const respond = (status: number, body: string) => {
-  fetchMock.mockResolvedValueOnce(new Response(body, { status }));
+const respond = (status: number, body: string, headers?: Record<string, string>) => {
+  fetchMock.mockResolvedValueOnce(new Response(body, { status, ...(headers ? { headers } : {}) }));
+};
+const MOVING = "The exchange is moving to a new server; nothing was done. Try again in a moment.";
+/** A refusal during a handover: not applied. Retry-After 0 keeps the test fast. */
+const handingOver = () => {
+  respond(503, JSON.stringify({ error: { code: "handing_over", message: MOVING } }), {
+    "retry-after": "0",
+  });
 };
 const sent = (call: number) =>
   (JSON.parse(fetchMock.mock.calls[call]?.[1]?.body as string) as { clientOrderId: string })
@@ -127,6 +134,49 @@ describe("HeroDemo order button", () => {
 
     await user.click(screen.getByRole("button", { name: "Back to the book" }));
     expect(screen.getByRole("button", { name: "Buy 5 shares at market" })).toHaveFocus();
+  });
+
+  describe("refused during a handover (handing_over: definitely not placed)", () => {
+    it("retries once with the same id and shows the result", async () => {
+      const { buy } = setup();
+      handingOver();
+      respond(201, JSON.stringify(placed));
+      await buy();
+      expect(
+        await screen.findByRole("heading", { name: "What the exchange did with ord_9" }),
+      ).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sent(1)).toBe(sent(0));
+      expect(screen.queryByText(UNKNOWN)).not.toBeInTheDocument();
+    });
+
+    it("shows the server's message if the retry is refused too, never 'may have been placed'", async () => {
+      const { buy } = setup();
+      handingOver();
+      handingOver();
+      await buy();
+      expect(await screen.findByText(MOVING)).toBeInTheDocument();
+      expect(screen.queryByText(UNKNOWN)).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sent(1)).toBe(sent(0));
+
+      // Nothing was placed: the next press is a new order.
+      respond(201, JSON.stringify(placed));
+      await buy();
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+      });
+      expect(sent(2)).not.toBe(sent(0));
+    });
+
+    it("still says the outcome is unknown when the retry's own outcome is", async () => {
+      const { buy } = setup();
+      handingOver();
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      await buy();
+      expect(await screen.findByText(UNKNOWN)).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   it("does not report an unknown order when no order was sent (the guest session failed)", async () => {

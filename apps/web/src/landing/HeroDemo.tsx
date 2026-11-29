@@ -10,7 +10,13 @@ import { Link } from "react-router";
 import { ApiRequestError, api } from "../lib/api";
 import { changeTone, duration, pct, price } from "../lib/format";
 import { useExchange } from "../lib/health";
-import { describeEvent, isCommandResult, outcomeUnknown, replayedMessage } from "../lib/orders";
+import {
+  describeEvent,
+  isCommandResult,
+  outcomeUnknown,
+  replayedMessage,
+  retryIfHandingOver,
+} from "../lib/orders";
 import { ensureSession } from "../lib/session";
 import { useClientOrderId } from "../lib/useClientOrderId";
 import { useMediaQuery } from "../lib/useMediaQuery";
@@ -54,14 +60,17 @@ export function HeroDemo() {
       const { token } = await ensureSession();
       const order = { symbol: SYMBOL, side: "buy", type: "market", qty: 5 } as const;
       ordering = true;
-      const placed = await api<CommandResult>("/api/orders", {
-        method: "POST",
-        token,
-        // The token is part of the details: a new guest account means a new order.
-        body: { ...order, clientOrderId: clientOrderIds.next({ order, token }) },
-        allow: [422],
-        validate: isCommandResult,
-      });
+      // The token is part of the details: a new guest account means a new order.
+      const body = { ...order, clientOrderId: clientOrderIds.next({ order, token }) };
+      const placed = await retryIfHandingOver(() =>
+        api<CommandResult>("/api/orders", {
+          method: "POST",
+          token,
+          body,
+          allow: [422],
+          validate: isCommandResult,
+        }),
+      );
       setSwapped(true);
       setResult(placed);
       clientOrderIds.settled(); // only once a valid result is in hand

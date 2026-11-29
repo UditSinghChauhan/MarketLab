@@ -42,6 +42,8 @@ const exitWithin = (server: ServerProcess, ms: number): Promise<Exit> =>
   ]);
 
 const STARTING = { status: "starting", reason: "waiting for the previous instance" };
+/** The application_name of the connection that holds the lock in `holdLock`. */
+const OLD_INSTANCE = "marketlab/srv-old-abcde/7e0a08c";
 
 /** The latest session's log sequence numbers, in order. */
 const logSequence = (url: string) =>
@@ -137,7 +139,7 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
    * request, as an instance from before handovers did.
    */
   async function holdLock(url: string) {
-    holder = new pg.Client({ connectionString: url });
+    holder = new pg.Client({ connectionString: url, application_name: OLD_INSTANCE });
     await holder.connect();
     await holder.query("SELECT pg_advisory_lock($1)", [WRITER_LOCK]);
   }
@@ -266,6 +268,14 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect(waited).toBeLessThan(6_000);
     expect(next.events.map((e) => e.event)).not.toContain("lock_acquired");
     expect(next.events.at(-1)).toMatchObject({ event: "lock_waiting", gaveUp: true, level: 50 });
+    // Each report names who holds the lock, read from pg_locks and pg_stat_activity.
+    const waiting = next.events.filter((e) => e.event === "lock_waiting");
+    for (const report of waiting) {
+      expect(report).toMatchObject({
+        holderApplicationName: OLD_INSTANCE,
+        holderBackendStart: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) as unknown,
+      });
+    }
 
     // The holder was never disturbed, and the new instance left nothing behind.
     expect(await writerLockHolders(db.url)).toBe(1);
@@ -371,6 +381,89 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect((await exitWithin(old, 10_000)).code).toBe(0);
     next.signal("SIGTERM");
     expect((await exitWithin(next, 10_000)).code).toBe(0);
+  }, 60_000);
+
+  it("names its log connection marketlab/<instance>/<commit>, and says which RENDER_* variables it saw", async () => {
+    db = await createDatabase(admin);
+    const server = await start({
+      RENDER_INSTANCE_ID: "srv-test-2zcfw",
+      RENDER_GIT_COMMIT: "fa0a4bc1a64f242b42503924f661f8c0625c5a34",
+    });
+    const names = await withClient(db.url, async (client) => {
+      const { rows } = await client.query<{ name: string }>(
+        "SELECT application_name AS name FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+      );
+      return rows.map((r) => r.name);
+    });
+    expect(names).toEqual(["marketlab/srv-test-2zcfw/fa0a4bc"]);
+    expect(await server.waitFor("engine_ready")).toMatchObject({
+      applicationName: "marketlab/srv-test-2zcfw/fa0a4bc",
+      renderVariables: "RENDER_GIT_COMMIT,RENDER_INSTANCE_ID",
+    });
+  }, 60_000);
+
+  it("a superseded instance lets go of the lock it retook to check the log", async () => {
+    // Both instances idle: the old one wakes first, retakes the free lock,
+    // finds the new one's entries and stands down. It must not keep the lock,
+    // or the new one could never write again.
+    db = await createDatabase(admin);
+    const old = await start({ IDLE_AFTER_MS: "1500" });
+    await old.waitFor("log_suspended", 10_000);
+    const next = await start({ IDLE_AFTER_MS: "1500" });
+    const token = await openGuest(next.base); // the new instance writes
+    await next.waitFor("log_suspended", 10_000);
+    expect(await writerLockHolders(db.url)).toBe(0);
+
+    expect((await fetch(`${old.base}/api/session`, { method: "POST" })).status).toBe(503);
+    await old.waitFor("persistence_failed");
+    expect(await writerLockHolders(db.url)).toBe(0);
+
+    // The new instance wakes and writes as usual.
+    expect(await placeOrder(next.base, token, 1)).toBe(201);
+    expect((await health(next.base)).status).toBe(200);
+  }, 60_000);
+
+  it("exits with code 1 once its successor is gone, so the platform restarts it", async () => {
+    db = await createDatabase(admin);
+    const old = await start({ SUCCESSOR_CHECK_MS: "500" });
+    const next = await start();
+    await old.waitFor("handover_completed");
+
+    // While the successor holds the lock, the old instance only waits.
+    await sleep(2_000);
+    expect(old.child.exitCode).toBeNull();
+    expect(old.events.map((e) => e.event)).not.toContain("successor_lost");
+    expect(await writerLockHolders(db.url)).toBe(1); // checking never takes it
+
+    // The successor dies without a shutdown; PostgreSQL frees its lock.
+    next.child.kill("SIGKILL");
+    const killed = Date.now();
+    await next.exited;
+    const exit = await exitWithin(old, 10_000);
+    console.info(`the old instance exited ${String(exit.at - killed)} ms after its successor died`);
+    expect(exit.code, describeExit(exit, old.output())).toBe(1);
+    expect(await old.waitFor("successor_lost")).toMatchObject({ checks: 2, level: 50 });
+    // Two checks 500 ms apart, after the successor's connection closed.
+    expect(exit.at - killed).toBeLessThan(5_000);
+
+    // Restarted, as the platform would, it takes the free lock and serves.
+    const restarted = await start();
+    expect(await restarted.waitFor("replay_verified")).toMatchObject({
+      seq: (await logState(db.url)).head,
+    });
+    expect((await health(restarted.base)).status).toBe(200);
+  }, 60_000);
+
+  it("refuses to start on a pooled connection, at once and saying why", async () => {
+    db = await createDatabase(admin);
+    // Never resolved or connected to: the check comes first.
+    const pooled = "postgresql://user:secret@ep-cool-name-a1b2c3d4-pooler.example.invalid/db";
+    const server = await startServer({ databaseUrl: pooled, ready: false });
+    servers.push(server);
+    const exit = await exitWithin(server, 5_000);
+    expect(exit.code, describeExit(exit, server.output())).toBe(1);
+    expect(server.output()).toMatch(/pooler.*direct/i);
+    expect(server.output()).not.toContain("secret");
   }, 60_000);
 
   it("stops at once if signalled while still waiting for the lock", async () => {

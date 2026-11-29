@@ -18,13 +18,15 @@ import { buildApp, type Lifecycle } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createEventLog } from "./events.js";
 import { EngineHost, HandedOverError, HostUnavailableError } from "./host.js";
+import { applicationName, renderVariables } from "./identity.js";
 import { INSTRUMENTS } from "./instruments.js";
 import { MemoryLog } from "./log/memory.js";
-import { connectionOptions } from "./log/connection.js";
-import { PostgresLog } from "./log/postgres.js";
-import { LockWaitTimeoutError, type CommandLog } from "./log/types.js";
+import { assertDirectConnection, connectionOptions } from "./log/connection.js";
+import { PostgresLog, writerLockHeld } from "./log/postgres.js";
+import { LockWaitTimeoutError, type CommandLog, type LockHolder } from "./log/types.js";
 import { closeServer, createStartingServer, listen } from "./starting.js";
 import { StreamHub } from "./stream.js";
+import { watchSuccessor } from "./successor.js";
 
 const loaded = loadConfig();
 // Serve the web build next to this package by default (apps/web/dist), whether
@@ -67,13 +69,66 @@ interface Running {
 }
 let running: Running | undefined;
 
+/**
+ * After standing down, watches for the successor dying before it serves:
+ * the writer lock free on two checks in a row (ADR 0009). The process then
+ * exits with code 1, the platform restarts it, and the restart takes the free
+ * lock and replays. Each check is its own short-lived connection, which never
+ * takes the lock; a failed check is only a warning.
+ */
+function watchForSuccessor(options: pg.ClientConfig): void {
+  watchSuccessor({
+    everyMs: config.SUCCESSOR_CHECK_MS,
+    lockHeld: async () => {
+      const client = new pg.Client(options);
+      client.on("error", () => undefined); // reported by the failed query instead
+      try {
+        await client.connect();
+        return await writerLockHeld(client);
+      } finally {
+        await client.end().catch(() => undefined);
+      }
+    },
+    onError: (error) => {
+      console.warn("Could not check the command log's writer lock:", describeError(error));
+    },
+    onLost: (checks) => {
+      if (shuttingDown) return; // being stopped anyway
+      emit(
+        "successor_lost",
+        { checks, everyMs: config.SUCCESSOR_CHECK_MS },
+        { message: "nobody holds the command log; exiting so this instance restarts and replays" },
+      );
+      process.exit(1);
+    },
+  });
+}
+
+/** The log's connection options, once `openLog` has read DATABASE_URL. */
+let clientOptions: pg.ClientConfig | undefined;
+/** Who held the writer lock at the last `lock_waiting` report. */
+let lastHolder: LockHolder | null = null;
+const holderFields = () => ({
+  holderApplicationName: lastHolder?.applicationName ?? null,
+  holderBackendStart: lastHolder?.backendStart ?? null,
+});
+
 async function openLog(): Promise<CommandLog> {
   if (!config.DATABASE_URL) {
     if (config.NODE_ENV === "production") throw new Error("DATABASE_URL is required in production");
     console.warn("DATABASE_URL not set: using an in-memory command log (state is lost on restart)");
     return new MemoryLog();
   }
-  const options = connectionOptions(config.DATABASE_URL);
+  const production = config.NODE_ENV === "production";
+  // A pooler would leave deploys unable to hand over, silently: refuse it.
+  if (production) assertDirectConnection(config.DATABASE_URL);
+  // Every log connection names this instance and its build, so whoever waits
+  // for the lock can say who holds it.
+  const options = {
+    ...connectionOptions(config.DATABASE_URL),
+    application_name: applicationName(),
+  };
+  clientOptions = options;
   // The log closes its connection while the exchange is idle and opens a new
   // one when it is used again. A connection lost while open is fatal: the
   // engine may hold ticks the log does not, so the process restarts and replays.
@@ -91,10 +146,13 @@ async function openLog(): Promise<CommandLog> {
     // over (or, if it predates handovers, until it is idle).
     {
       timeoutMs: config.LOCK_WAIT_MS,
-      onWaiting: (waitedMs) => {
-        emit("lock_waiting", { waitedMs, timeoutMs: config.LOCK_WAIT_MS });
+      onWaiting: (waitedMs, holder) => {
+        lastHolder = holder;
+        emit("lock_waiting", { waitedMs, timeoutMs: config.LOCK_WAIT_MS, ...holderFields() });
       },
     },
+    // Without LISTEN this instance could never hear a deploy ask for the log.
+    { requireNotifications: production },
   );
 }
 
@@ -119,7 +177,12 @@ async function main(): Promise<void> {
     // the previous instance keeps serving.
     emit(
       "lock_waiting",
-      { waitedMs: config.LOCK_WAIT_MS, timeoutMs: config.LOCK_WAIT_MS, gaveUp: true },
+      {
+        waitedMs: config.LOCK_WAIT_MS,
+        timeoutMs: config.LOCK_WAIT_MS,
+        gaveUp: true,
+        ...holderFields(),
+      },
       { level: "error", message: describeError(error) },
     );
     await closeServer(server);
@@ -148,6 +211,7 @@ async function main(): Promise<void> {
     // SIGTERM, rather than exit and contend for the log.
     onSuperseded: (error) => {
       hub.stop();
+      if (clientOptions) watchForSuccessor(clientOptions);
       if (error instanceof HandedOverError) return; // handover_completed said so
       emit(
         "persistence_failed",
@@ -192,6 +256,8 @@ async function main(): Promise<void> {
     snapshotSeq: host.replay.snapshotSeq,
     persistence: log.kind,
     port,
+    applicationName: applicationName(),
+    renderVariables: renderVariables(),
   });
 }
 

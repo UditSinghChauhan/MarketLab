@@ -283,6 +283,13 @@ export interface HealthResponse {
   readonly uptimeS: number;
   readonly persistence: "postgres" | "memory";
   readonly invariantViolations: number;
+  /** Event streams open now. While any is, the exchange never goes idle. */
+  readonly watchers: number;
+  /**
+   * Seconds until the exchange goes idle and releases the command log, if
+   * nothing happens meanwhile: null while anyone watches, 0 once idle.
+   */
+  readonly idleInS: number | null;
   /**
    * How the last start rebuilt state: log entries replayed, milliseconds taken,
    * and the snapshot it started from (the log sequence it covers; 0 if none).

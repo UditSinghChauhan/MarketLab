@@ -19,13 +19,43 @@ export function newClientOrderId(): string {
 }
 
 /**
+ * The exchange refused the request before it reached the engine, because it
+ * is moving to a new server or shutting down: nothing was done.
+ */
+export const HANDING_OVER = "handing_over";
+
+const isHandingOver = (error: unknown): error is ApiRequestError =>
+  error instanceof ApiRequestError && error.code === HANDING_OVER;
+
+/**
  * True when an order request failed without saying whether the order was
  * placed: no response at all, a server error (the write may have reached the
  * log before the reply was lost), or a success status with a body that is not
- * a command result (`UnexpectedResponseError`). A 4xx means it was not placed.
+ * a command result (`UnexpectedResponseError`). A 4xx means it was not placed,
+ * and so does a 503 `handing_over`.
  */
 export function outcomeUnknown(error: unknown): boolean {
-  return !(error instanceof ApiRequestError) || error.status >= 500;
+  return !(error instanceof ApiRequestError) || (error.status >= 500 && !isHandingOver(error));
+}
+
+const RETRY_DEFAULT_MS = 2_000;
+const RETRY_MAX_MS = 10_000;
+
+/**
+ * Sends a request, and if the exchange refused it during a handover (so it
+ * was not applied), waits for `Retry-After` and sends it once more, unchanged:
+ * an order keeps its client order id. A second refusal, or any other error,
+ * reaches the caller.
+ */
+export async function retryIfHandingOver<T>(send: () => Promise<T>): Promise<T> {
+  try {
+    return await send();
+  } catch (error) {
+    if (!isHandingOver(error)) throw error;
+    const wait = Math.min(error.retryAfterMs ?? RETRY_DEFAULT_MS, RETRY_MAX_MS);
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    return send();
+  }
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

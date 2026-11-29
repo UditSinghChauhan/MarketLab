@@ -36,6 +36,7 @@ import {
   retentionCutoff,
   type CommandLog,
   type HandoverOutcome,
+  type LockHolder,
   type LogEntry,
   type Session,
   type StoredSnapshot,
@@ -104,6 +105,26 @@ const HANDOVER_CHECK_MS = 50;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * The log's connection cannot `LISTEN`, so this process could never hear a
+ * deploy ask for the log: typically a transaction-mode pooler (ADR 0009).
+ */
+export class NotificationsUnavailableError extends Error {
+  override name = "NotificationsUnavailableError";
+}
+
+/** Options for opening the log, beyond waiting for the lock. */
+export interface OpenOptions {
+  /**
+   * Refuse to open on a connection that cannot `LISTEN` for handover
+   * requests (production), instead of opening one that could never hand over.
+   */
+  readonly requireNotifications?: boolean;
+}
+
+const LISTEN_HINT =
+  "handovers need a direct connection to PostgreSQL, not a pooler (DEPLOYMENT.md)";
+
+/**
  * Calls `handler` with the payload of every notification on the handover
  * channel; false if the connection cannot receive notifications.
  */
@@ -136,6 +157,26 @@ async function lockHeldElsewhere(db: Queryable): Promise<boolean> {
         WHERE locktype = 'advisory' AND granted
           AND classid = 0 AND objid = $1 AND objsubid = 1
           AND pid <> pg_backend_pid()
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+     ) AS held`,
+    [WRITER_LOCK],
+  );
+  return row?.held === true;
+}
+
+/**
+ * True if any session holds the writer lock on this database. Reads only
+ * `pg_locks`, a system view: it neither takes the lock nor touches a table,
+ * so a process that does not own the log may call it (ADR 0009).
+ */
+export async function writerLockHeld(db: Queryable): Promise<boolean> {
+  const [row] = await select(
+    db,
+    HeldRow,
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted
+          AND classid = 0 AND objid = $1 AND objsubid = 1
           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
      ) AS held`,
     [WRITER_LOCK],
@@ -201,8 +242,44 @@ export interface LockWait {
   readonly pollMs?: number;
   /** Between `onWaiting` calls; default thirty seconds. The first call is at once. */
   readonly reportEveryMs?: number;
-  /** Called while waiting, with the time waited so far. */
-  readonly onWaiting?: (waitedMs: number) => void;
+  /**
+   * Called while waiting, with the time waited so far and the session that
+   * holds the lock (null if it could not be read, or it was just released).
+   */
+  readonly onWaiting?: (waitedMs: number, holder: LockHolder | null) => void;
+}
+
+const HolderRow = z.object({
+  application_name: z.string(),
+  backend_start: z.coerce.date(),
+});
+
+/**
+ * The session holding the writer lock on this database: `pg_locks` joined with
+ * `pg_stat_activity`. Both are system views, so a process waiting for the lock
+ * still touches no table (ADR 0009). Null if nobody holds it, or the lookup
+ * fails: it only informs the `lock_waiting` report.
+ */
+async function lockHolder(db: Queryable): Promise<LockHolder | null> {
+  try {
+    const [row] = await select(
+      db,
+      HolderRow,
+      `SELECT a.application_name, a.backend_start
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.granted
+          AND l.classid = 0 AND l.objid = $1 AND l.objsubid = 1
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND a.datname = current_database()
+        LIMIT 1`,
+      [WRITER_LOCK],
+    );
+    return row
+      ? { applicationName: row.application_name, backendStart: row.backend_start.toISOString() }
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export class PostgresLog<C extends Queryable = Queryable> implements CommandLog {
@@ -251,23 +328,37 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
   static connect<D extends Queryable>(
     connector: Connector<D>,
     wait?: LockWait,
+    options: OpenOptions = {},
   ): Promise<PostgresLog<D>> {
-    return PostgresLog.start(connector, () => Promise.resolve(), wait);
+    return PostgresLog.start(connector, () => Promise.resolve(), wait, options);
   }
 
   /**
-   * Connects and takes the single-writer lock (waiting for it if allowed);
-   * only then migrates the schema and prunes old sessions.
+   * Connects, starts listening for handover requests, and takes the
+   * single-writer lock (waiting for it if allowed); only then migrates the
+   * schema and prunes old sessions.
    */
   private static async start<D extends Queryable>(
     connector: Connector<D>,
     onClose: () => Promise<void>,
     wait?: LockWait,
+    options: OpenOptions = {},
   ): Promise<PostgresLog<D>> {
     const db = await connector.connect();
     const log = new PostgresLog(connector, undefined, onClose);
     try {
-      await log.listenOn(db);
+      let listening: boolean;
+      try {
+        listening = await log.listenOn(db);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new NotificationsUnavailableError(`LISTEN failed (${reason}): ${LISTEN_HINT}`);
+      }
+      if (!listening && options.requireNotifications) {
+        throw new NotificationsUnavailableError(
+          `This connection cannot receive notifications: ${LISTEN_HINT}`,
+        );
+      }
       log.lockWaitedMs = await log.acquire(db, wait);
       for (const statement of MIGRATION) await db.query(statement);
       await pruneSessions(db, Date.now());
@@ -309,7 +400,7 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
         await notify(db, `${REQUEST} ${this.id}`);
         if (waited - reportedAt >= (wait.reportEveryMs ?? 30_000)) {
           reportedAt = waited;
-          wait.onWaiting?.(waited);
+          if (wait.onWaiting) wait.onWaiting(waited, await lockHolder(db));
         }
         if (signal.releases !== releases) continue; // it let go since this attempt began
         const pause = Math.min(wait.pollMs ?? 2_000, wait.timeoutMs - waited);
@@ -327,14 +418,19 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
     }
   }
 
-  /** Listens on the handover channel on `db`, once per connection. */
-  private async listenOn(db: C): Promise<void> {
-    if (this.listening.has(db)) return;
+  /**
+   * Listens on the handover channel on `db`, once per connection. False if
+   * the connection has no way to receive notifications.
+   */
+  private async listenOn(db: C): Promise<boolean> {
+    if (this.listening.has(db)) return true;
     this.listening.add(db);
     try {
-      await listen(db, (payload) => {
+      const listening = await listen(db, (payload) => {
         this.notified(db, payload);
       });
+      if (!listening) this.listening.delete(db);
+      return listening;
     } catch (error) {
       this.listening.delete(db);
       throw error;
@@ -433,6 +529,10 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
     );
     const head = row?.head ?? 0;
     if (head !== expectedSeq) {
+      // Another process wrote while this one was away: it owns the log now.
+      // Let go of the lock this reconnect just took, or that process could
+      // never retake it, and this one never answers a handover request.
+      await this.suspend().catch(() => undefined);
       throw new LogHeadMovedError(
         `The command log changed while the engine was away: expected ${String(expectedSeq)} entries, found ${String(head)}`,
       );

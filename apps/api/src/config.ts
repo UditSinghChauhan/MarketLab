@@ -78,6 +78,12 @@ const Env = z.object({
    * the process without warning.
    */
   SHUTDOWN_DEADLINE_MS: z.coerce.number().int().min(1_000).max(29_000).default(20_000),
+  /**
+   * How often an instance that handed over the command log checks whether
+   * its successor still holds it (ADR 0009). Process tests shorten it; leave
+   * it at ten seconds otherwise.
+   */
+  SUCCESSOR_CHECK_MS: z.coerce.number().int().min(100).default(10_000),
   /** Multiplies every rate limit. The end-to-end suite raises it; leave it at 1 otherwise. */
   RATE_LIMIT_SCALE: z.coerce.number().positive().default(1),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),

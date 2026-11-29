@@ -11,6 +11,10 @@
  * it: PGlite has a single connection, so it cannot show two writers.
  */
 
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import pg from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -23,14 +27,16 @@ import {
   type HostOptions,
 } from "./host.js";
 import { INSTRUMENTS } from "./instruments.js";
-import { PostgresLog, type Connector, type Queryable } from "./log/postgres.js";
+import { PostgresLog, writerLockHeld, type Connector, type Queryable } from "./log/postgres.js";
 import {
   LockHeldError,
   LockWaitTimeoutError,
   type CommandLog,
   type HandoverOutcome,
+  type LockHolder,
 } from "./log/types.js";
 import { StreamHub } from "./stream.js";
+import { watchSuccessor } from "./successor.js";
 import { CountingLog, buy, clock, hostOptions, pgliteLog, testConfig } from "./test/fixtures.js";
 import {
   createDatabase,
@@ -154,7 +160,8 @@ describe("handover over HTTP", () => {
     expect(refused.statusCode).toBe(503);
     expect(refused.headers["retry-after"]).toBe("2");
     const { error } = refused.json<{ error: { code: string; message: string } }>();
-    expect(error.code).toBe("unavailable");
+    // Refused before it reached the engine: a client knows it was not placed.
+    expect(error.code).toBe("handing_over");
     expect(error.message).toContain("moving to a new server");
     expect((await app.inject({ method: "POST", url: "/api/session" })).statusCode).toBe(503);
     expect((await app.inject("/api/replay")).statusCode).toBe(503);
@@ -178,6 +185,117 @@ describe("handover over HTTP", () => {
     });
     expect(await host.stop()).toBe("handed-over");
     hub.stop();
+    await app.close();
+  });
+
+  /** A built web app: the page and one asset. */
+  function webDist(): string {
+    const dist = mkdtempSync(path.join(tmpdir(), "marketlab-web-"));
+    mkdirSync(path.join(dist, "assets"));
+    writeFileSync(
+      path.join(dist, "index.html"),
+      '<!doctype html><html><head><title>MarketLab</title></head><body><div id="root"></div></body></html>',
+    );
+    writeFileSync(path.join(dist, "assets", "app.js"), 'console.log("app")');
+    return dist;
+  }
+
+  /**
+   * Visitors keep getting the app, which shows its own "reconnecting" or
+   * "starting" state, instead of a JSON error page; only the API is refused.
+   */
+  it.each(["handing over", "handed over", "shutting down"] as const)(
+    "keeps serving the web app while %s, and refuses only the API",
+    async (state) => {
+      const log = new AskedLog();
+      const { host, waitFor } = await instance(log);
+      const hub = new StreamHub(host, INSTRUMENTS);
+      host.watch(() => hub.size);
+      const lifecycle = { draining: false };
+      const app = await buildApp({
+        config: { ...testConfig(), WEB_DIST: webDist() },
+        host,
+        hub,
+        instruments: INSTRUMENTS,
+        persistence: "memory",
+        lifecycle,
+      });
+      const { token } = (await app.inject({ method: "POST", url: "/api/session" })).json<{
+        token: string;
+      }>();
+
+      if (state === "shutting down") {
+        lifecycle.draining = true;
+      } else {
+        log.ask();
+        await eventually(() => Promise.resolve(log.handOvers === 1), 2_000, "the handover");
+        if (state === "handed over") {
+          log.answer("taken");
+          await waitFor("handover_completed");
+        }
+      }
+
+      for (const url of ["/", "/terminal/ORBT", "/replay", "/assets/app.js"]) {
+        const page = await app.inject(url);
+        expect(page.statusCode, url).toBe(200);
+        expect(page.headers.connection, url).toBe("close");
+      }
+      expect((await app.inject("/")).headers["content-type"]).toContain("text/html");
+
+      for (const request of [
+        {
+          method: "POST",
+          url: "/api/orders",
+          payload: { symbol: "ORBT", side: "buy", type: "market", qty: 1 },
+        },
+        { method: "POST", url: "/api/session" },
+        { method: "GET", url: "/api/markets" },
+        { method: "GET", url: "/api/replay" },
+        { method: "GET", url: "/api/stream?symbol=ORBT" },
+        { method: "GET", url: "/api/no-such-endpoint" },
+      ] as const) {
+        const refused = await app.inject({
+          ...request,
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(refused.statusCode, request.url).toBe(503);
+        expect(refused.headers["retry-after"], request.url).toBe("2");
+        expect(refused.json<{ error: { code: string } }>().error.code, request.url).toBe(
+          "handing_over",
+        );
+      }
+      const health = await app.inject("/api/health");
+      expect(health.statusCode).toBe(503);
+      expect(health.json()).toMatchObject({ status: "stopping" });
+
+      hub.stop();
+      await app.close();
+    },
+  );
+
+  it("still answers 'unavailable' when the log failed: the outcome may be unknown", async () => {
+    const log = new CountingLog();
+    const { host } = await instance(log);
+    const hub = new StreamHub(host, INSTRUMENTS);
+    const app = await buildApp({
+      config: testConfig(),
+      host,
+      hub,
+      instruments: INSTRUMENTS,
+      persistence: "memory",
+    });
+    const { token } = (await app.inject({ method: "POST", url: "/api/session" })).json<{
+      token: string;
+    }>();
+    vi.spyOn(log, "append").mockRejectedValueOnce(new Error("connection lost"));
+    const failed = await app.inject({
+      method: "POST",
+      url: "/api/orders",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { symbol: "ORBT", side: "buy", type: "market", qty: 1 },
+    });
+    expect(failed.statusCode).toBe(503);
+    expect(failed.json<{ error: { code: string } }>().error.code).toBe("unavailable");
     await app.close();
   });
 });
@@ -212,6 +330,43 @@ describe("handover on PostgreSQL (PGlite)", () => {
     expect(restarted.exchange.stateHash()).toBe(a.host.exchange.stateHash());
   }, 60_000);
 
+  it("a superseded host notices that its successor is gone: the lock free on two checks in a row", async () => {
+    const { log, db } = await pgliteLog();
+    const a = await instance(log);
+    await a.beat(IDLE_AFTER_MS + TICK_MS); // A suspends its log
+    const bLog = await PostgresLog.open(db);
+    const b = await instance(bLog, a.time.now());
+    await b.host.openGuest(); // B writes
+    a.host.watch(() => 1);
+    await a.beat(TICK_MS); // A wakes and finds B's entry
+    expect(a.host.superseded).toBe(true);
+
+    const checks: boolean[] = [];
+    const onLost = vi.fn();
+    const watch = watchSuccessor({
+      lockHeld: async () => {
+        const held = await writerLockHeld(db);
+        checks.push(held);
+        return held;
+      },
+      everyMs: 20,
+      onLost,
+    });
+    await eventually(() => Promise.resolve(checks.length >= 5), 5_000, "five checks");
+    expect(checks.every(Boolean)).toBe(true); // B holds it; A let go of its own
+    expect(onLost).not.toHaveBeenCalled();
+
+    await bLog.suspend(); // B is gone: nothing holds the lock
+    await eventually(() => Promise.resolve(onLost.mock.calls.length > 0), 5_000, "onLost");
+    expect(checks.slice(-2)).toEqual([false, false]);
+    expect(onLost).toHaveBeenCalledWith(2);
+    const after = checks.length;
+    await sleep(100);
+    expect(checks.length).toBe(after); // it stopped checking
+    expect(onLost).toHaveBeenCalledOnce();
+    watch.stop();
+  }, 60_000);
+
   it("ignores a request while the log is suspended: the lock is already free", async () => {
     const log = new AskedLog();
     const a = await instance(log);
@@ -223,6 +378,57 @@ describe("handover on PostgreSQL (PGlite)", () => {
     });
     expect(log.handOvers).toBe(0);
     expect(a.host.handingOver).toBe(false);
+  });
+});
+
+describe("watchSuccessor", () => {
+  /** A watcher fed one answer per check; resolves once `answers` are used up. */
+  function feed(answers: (boolean | Error)[]) {
+    const onLost = vi.fn();
+    const onError = vi.fn();
+    let used = 0;
+    let finish = (): void => undefined;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const watch = watchSuccessor({
+      lockHeld: () => {
+        const answer = answers[used] ?? true;
+        used += 1;
+        if (used >= answers.length) setTimeout(finish, 20);
+        return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+      },
+      everyMs: 1,
+      onLost: (checks) => {
+        onLost(checks);
+        finish();
+      },
+      onError,
+    });
+    void done.then(() => {
+      watch.stop();
+    });
+    return { done, onLost, onError };
+  }
+
+  it("needs two free checks in a row: a held one in between starts again", async () => {
+    const { done, onLost } = feed([false, true, false, true, false, true]);
+    await done;
+    expect(onLost).not.toHaveBeenCalled();
+  });
+
+  it("counts a failed check as not free, and says so", async () => {
+    const failure = new Error("connection refused");
+    const { done, onLost, onError } = feed([false, failure, false, true]);
+    await done;
+    expect(onLost).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(failure);
+  });
+
+  it("fires once after two free checks", async () => {
+    const { done, onLost } = feed([true, false, false]);
+    await done;
+    expect(onLost).toHaveBeenCalledExactlyOnceWith(2);
   });
 });
 
@@ -339,6 +545,43 @@ describe.skipIf(!testDatabaseUrl)("handover between two instances on PostgreSQL"
     expect(a.host.active).toBe(true);
     expect(a.host.healthy).toBe(true);
     expect(names(a.events)).not.toContain("handover_started");
+  }, 30_000);
+
+  it("a waiting instance names the lock's holder: its application_name and when it connected", async () => {
+    db = await createDatabase(admin);
+    const holder = new pg.Client({
+      connectionString: db.url,
+      application_name: "marketlab/srv-old-abcde/7e0a08c",
+    });
+    await holder.connect();
+    try {
+      await holder.query("SELECT pg_advisory_lock($1)", [0x6d6c6162]);
+
+      const reports: { waitedMs: number; holder: LockHolder | null }[] = [];
+      await expect(
+        PostgresLog.connect(connector(db.url), {
+          timeoutMs: 1_000,
+          pollMs: 200,
+          reportEveryMs: 400,
+          onWaiting: (waitedMs, lockHolder) => {
+            reports.push({ waitedMs, holder: lockHolder });
+          },
+        }),
+      ).rejects.toBeInstanceOf(LockWaitTimeoutError);
+
+      expect(reports.length).toBeGreaterThanOrEqual(2);
+      const { rows } = await holder.query<{ started: Date }>(
+        "SELECT backend_start AS started FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+      );
+      for (const report of reports) {
+        expect(report.holder).toEqual({
+          applicationName: "marketlab/srv-old-abcde/7e0a08c",
+          backendStart: rows[0]?.started.toISOString(),
+        });
+      }
+    } finally {
+      await holder.end();
+    }
   }, 30_000);
 
   it("hands over within seconds while A has a watcher: one writer, nothing lost, same state", async () => {
