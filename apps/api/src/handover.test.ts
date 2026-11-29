@@ -11,6 +11,10 @@
  * it: PGlite has a single connection, so it cannot show two writers.
  */
 
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import pg from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -154,7 +158,8 @@ describe("handover over HTTP", () => {
     expect(refused.statusCode).toBe(503);
     expect(refused.headers["retry-after"]).toBe("2");
     const { error } = refused.json<{ error: { code: string; message: string } }>();
-    expect(error.code).toBe("unavailable");
+    // Refused before it reached the engine: a client knows it was not placed.
+    expect(error.code).toBe("handing_over");
     expect(error.message).toContain("moving to a new server");
     expect((await app.inject({ method: "POST", url: "/api/session" })).statusCode).toBe(503);
     expect((await app.inject("/api/replay")).statusCode).toBe(503);
@@ -178,6 +183,117 @@ describe("handover over HTTP", () => {
     });
     expect(await host.stop()).toBe("handed-over");
     hub.stop();
+    await app.close();
+  });
+
+  /** A built web app: the page and one asset. */
+  function webDist(): string {
+    const dist = mkdtempSync(path.join(tmpdir(), "marketlab-web-"));
+    mkdirSync(path.join(dist, "assets"));
+    writeFileSync(
+      path.join(dist, "index.html"),
+      '<!doctype html><html><head><title>MarketLab</title></head><body><div id="root"></div></body></html>',
+    );
+    writeFileSync(path.join(dist, "assets", "app.js"), 'console.log("app")');
+    return dist;
+  }
+
+  /**
+   * Visitors keep getting the app, which shows its own "reconnecting" or
+   * "starting" state, instead of a JSON error page; only the API is refused.
+   */
+  it.each(["handing over", "handed over", "shutting down"] as const)(
+    "keeps serving the web app while %s, and refuses only the API",
+    async (state) => {
+      const log = new AskedLog();
+      const { host, waitFor } = await instance(log);
+      const hub = new StreamHub(host, INSTRUMENTS);
+      host.watch(() => hub.size);
+      const lifecycle = { draining: false };
+      const app = await buildApp({
+        config: { ...testConfig(), WEB_DIST: webDist() },
+        host,
+        hub,
+        instruments: INSTRUMENTS,
+        persistence: "memory",
+        lifecycle,
+      });
+      const { token } = (await app.inject({ method: "POST", url: "/api/session" })).json<{
+        token: string;
+      }>();
+
+      if (state === "shutting down") {
+        lifecycle.draining = true;
+      } else {
+        log.ask();
+        await eventually(() => Promise.resolve(log.handOvers === 1), 2_000, "the handover");
+        if (state === "handed over") {
+          log.answer("taken");
+          await waitFor("handover_completed");
+        }
+      }
+
+      for (const url of ["/", "/terminal/ORBT", "/replay", "/assets/app.js"]) {
+        const page = await app.inject(url);
+        expect(page.statusCode, url).toBe(200);
+        expect(page.headers.connection, url).toBe("close");
+      }
+      expect((await app.inject("/")).headers["content-type"]).toContain("text/html");
+
+      for (const request of [
+        {
+          method: "POST",
+          url: "/api/orders",
+          payload: { symbol: "ORBT", side: "buy", type: "market", qty: 1 },
+        },
+        { method: "POST", url: "/api/session" },
+        { method: "GET", url: "/api/markets" },
+        { method: "GET", url: "/api/replay" },
+        { method: "GET", url: "/api/stream?symbol=ORBT" },
+        { method: "GET", url: "/api/no-such-endpoint" },
+      ] as const) {
+        const refused = await app.inject({
+          ...request,
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(refused.statusCode, request.url).toBe(503);
+        expect(refused.headers["retry-after"], request.url).toBe("2");
+        expect(refused.json<{ error: { code: string } }>().error.code, request.url).toBe(
+          "handing_over",
+        );
+      }
+      const health = await app.inject("/api/health");
+      expect(health.statusCode).toBe(503);
+      expect(health.json()).toMatchObject({ status: "stopping" });
+
+      hub.stop();
+      await app.close();
+    },
+  );
+
+  it("still answers 'unavailable' when the log failed: the outcome may be unknown", async () => {
+    const log = new CountingLog();
+    const { host } = await instance(log);
+    const hub = new StreamHub(host, INSTRUMENTS);
+    const app = await buildApp({
+      config: testConfig(),
+      host,
+      hub,
+      instruments: INSTRUMENTS,
+      persistence: "memory",
+    });
+    const { token } = (await app.inject({ method: "POST", url: "/api/session" })).json<{
+      token: string;
+    }>();
+    vi.spyOn(log, "append").mockRejectedValueOnce(new Error("connection lost"));
+    const failed = await app.inject({
+      method: "POST",
+      url: "/api/orders",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { symbol: "ORBT", side: "buy", type: "market", qty: 1 },
+    });
+    expect(failed.statusCode).toBe(503);
+    expect(failed.json<{ error: { code: string } }>().error.code).toBe("unavailable");
     await app.close();
   });
 });

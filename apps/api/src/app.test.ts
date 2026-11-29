@@ -511,8 +511,10 @@ describe("while shutting down", () => {
         const res = await served.inject(request);
         expect(res.statusCode, request.url).toBe(503);
         expect(res.headers.connection, request.url).toBe("close");
+        expect(res.headers["retry-after"], request.url).toBe("2");
+        // Refused before reaching the engine: definitely not applied.
         expect(res.json()).toEqual({
-          error: { code: "unavailable", message: "The exchange is restarting" },
+          error: { code: "handing_over", message: "The exchange is restarting" },
         });
       }
     } finally {
