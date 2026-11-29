@@ -143,6 +143,26 @@ async function lockHeldElsewhere(db: Queryable): Promise<boolean> {
   return row?.held === true;
 }
 
+/**
+ * True if any session holds the writer lock on this database. Reads only
+ * `pg_locks`, a system view: it neither takes the lock nor touches a table,
+ * so a process that does not own the log may call it (ADR 0009).
+ */
+export async function writerLockHeld(db: Queryable): Promise<boolean> {
+  const [row] = await select(
+    db,
+    HeldRow,
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted
+          AND classid = 0 AND objid = $1 AND objsubid = 1
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+     ) AS held`,
+    [WRITER_LOCK],
+  );
+  return row?.held === true;
+}
+
 const MIGRATION = [
   `CREATE TABLE IF NOT EXISTS sessions (
      id          BIGSERIAL PRIMARY KEY,
