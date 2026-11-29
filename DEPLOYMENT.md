@@ -89,18 +89,41 @@ assumed:
    done
    ```
 
-   Expect ten `201` and then `429`: the proxy overwrote the forged header with
-   your real address, so all 12 counted against one limit. If all 12 answer
-   `201`, the header passes through from the client and anyone can dodge the
-   limits with it: remove `CLIENT_IP_HEADER` and find the header Render's
-   proxy does set.
+   Behind Cloudflare, expect `403` for all 12: Cloudflare refuses any request
+   that arrives with its own `CF-Connecting-IP` header (error 1000), so the
+   forged value never reaches the service. That is a pass. Without Cloudflare
+   in front, expect ten `201` and then `429`: the proxy overwrote the forged
+   header with your real address, so all 12 counted against one limit. Either
+   way, if all 12 answer `201`, the header passes through from the client and
+   anyone can dodge the limits with it: remove `CLIENT_IP_HEADER` and find
+   the header the proxy does set.
 
-3. **Different visitors must count apart.** Within the same minute, open one
+   A `403` from every request says nothing about the limit itself, so check
+   that separately in step 3.
+
+3. **The limit must apply.** From the same machine, with no forged header,
+   send 11 session requests within a minute (the limit is 10 a minute; if
+   step 2 answered `201`s, wait a minute first):
+
+   ```sh
+   for i in $(seq 11); do
+     curl -s -i -X POST https://<your-service>.onrender.com/api/session \
+       | grep -iE '^HTTP/|^retry-after:|"error"'
+   done
+   ```
+
+   Expect ten `201` and then a `429` with a `retry-after` header and the body
+   `{"error":{"code":"rate_limited","message":"Too many requests; try again in …"}}`.
+   An eleventh `201` means the requests are not counted against one address.
+   A `429` with any other code or no message means the API's error mapping is
+   broken.
+
+4. **Different visitors must count apart.** Within the same minute, open one
    session from another network (a phone on mobile data). Expect `201`. A
    `429` means the header is missing and every visitor shares the proxy's
    limit.
 
-The check opens about 13 guest accounts, which count towards
+The check opens up to 21 guest accounts (11 behind Cloudflare), which count towards
 `MAX_GUESTS_PER_SESSION` until the session rolls over. Nothing logs or
 returns the addresses involved.
 
