@@ -2,6 +2,7 @@ import {
   LogHeadMovedError,
   pastRetention,
   type CommandLog,
+  type HandoverOutcome,
   type LogEntry,
   type Session,
   type StoredSnapshot,
@@ -88,6 +89,18 @@ export class MemoryLog implements CommandLog {
       if (!this.sessions.some((s) => s.id === id)) this.snapshots.delete(id);
     }
     return Promise.resolve();
+  }
+
+  /** Kept for test doubles: no other process can share this log, so none ever asks for it. */
+  protected handoverListener: (() => void) | undefined;
+
+  onHandoverRequest(listener: () => void): void {
+    this.handoverListener = listener;
+  }
+
+  /** Nobody else can take this log: it is always kept. */
+  handOver(): Promise<HandoverOutcome> {
+    return Promise.resolve("kept");
   }
 
   close(): Promise<void> {

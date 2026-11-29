@@ -252,29 +252,36 @@ describe.skipIf(!testDatabaseUrl)("persistence failures on PostgreSQL", () => {
     60_000,
   );
 
-  it("two processes started at once: exactly one takes the lock and writes", async () => {
+  it("two processes started at once: one writer at a time, and the second takes over by handover", async () => {
     db = await createDatabase(admin);
     // Both start together on an empty database; neither has created the tables.
-    const env = { LOCK_WAIT_MS: "3000" };
-    const both = await Promise.all([start(env, db.url, false), start(env, db.url, false)]);
-    const winner = await Promise.any(both.map((s) => s.waitFor("engine_ready").then(() => s)));
-    const loser = both.find((s) => s !== winner);
-    if (!loser) throw new Error("unreachable");
-    console.info(`winner: process ${String(both.indexOf(winner))}`);
+    const both = await Promise.all([start({}, db.url, false), start({}, db.url, false)]);
+    const first = await Promise.any(both.map((s) => s.waitFor("engine_ready").then(() => s)));
+    const second = both.find((s) => s !== first);
+    if (!second) throw new Error("unreachable");
+    console.info(`first to the lock: process ${String(both.indexOf(first))}`);
 
-    const exit = await exitWithin(loser);
-    expect(exit.code, describeExit(exit, loser.output())).toBe(1);
-    expect(loser.events.map((e) => e.event)).not.toContain("lock_acquired");
-    expect(loser.events.map((e) => e.event)).not.toContain("engine_ready");
-    expect(loser.events.at(-1)).toMatchObject({ event: "lock_waiting", gaveUp: true });
-
-    expect(winner.events.filter((e) => e.event === "lock_acquired")).toHaveLength(1);
+    // The second kept asking for the log; the first, once ready, handed it over.
+    const handedOver = await first.waitFor("handover_completed");
+    await second.waitFor("engine_ready");
+    expect(await second.waitFor("replay_verified")).toMatchObject({
+      seq: handedOver.seq,
+      stateHash: handedOver.stateHash,
+    });
+    for (const server of both) {
+      expect(server.events.filter((e) => e.event === "lock_acquired")).toHaveLength(1);
+    }
     expect(await writerLockHolders(db.url)).toBe(1);
     expect((await logState(db.url)).sessions).toBe(1);
-    expect(await connectionsTo(admin, db.name)).toBe(1); // the winner's own
-    const token = await openGuest(winner.base);
-    expect(await placeOrder(winner.base, token, 2)).toBe(201);
-    await stopCleanly(winner);
+    expect(await connectionsTo(admin, db.name)).toBe(1); // the second's own
+    expect((await fetch(`${first.base}/api/session`, { method: "POST" })).status).toBe(503);
+
+    const token = await openGuest(second.base);
+    expect(await placeOrder(second.base, token, 2)).toBe(201);
+    await stopCleanly(second);
+    first.signal("SIGTERM");
+    const exit = await exitWithin(first);
+    expect(exit.code, describeExit(exit, first.output())).toBe(0);
     const state = await expectSnapshotNotAhead();
     expect(state.snapshotSeq).toBe(state.head);
     expect(state.sessions).toBe(1);

@@ -62,9 +62,15 @@ export class StreamHub {
     const unwatch = this.host.onSessionStart(() => {
       this.endAll();
     });
+    // A handover (ADR 0009): browsers reconnect, and reach the new instance
+    // once the platform routes traffic to it.
+    const unhand = this.host.onHandover(() => {
+      this.endAll();
+    });
     this.unsubscribe = () => {
       unsubscribe();
       unwatch();
+      unhand();
     };
     this.timers.push(
       setInterval(() => {

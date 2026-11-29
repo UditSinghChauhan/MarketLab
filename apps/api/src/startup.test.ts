@@ -18,6 +18,7 @@ import pg from "pg";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import {
+  WRITER_LOCK,
   buildServer,
   connectionsTo,
   createDatabase,
@@ -113,7 +114,12 @@ describe.skipIf(!testDatabaseUrl)("SIGTERM before the engine is ready", () => {
   it("while waiting for the writer lock: exits at once, holding nothing", async () => {
     db = await createDatabase(admin);
     const { head } = await existingLog();
-    const old = await start();
+    // The lock's holder never answers a handover request (as an instance from
+    // before handovers did), so the new process stays in this stage.
+    const holder = new pg.Client({ connectionString: db.url });
+    await holder.connect();
+    cleanups.push(() => holder.end().catch(() => undefined));
+    await holder.query("SELECT pg_advisory_lock($1)", [WRITER_LOCK]);
     const waiting = await start({}, false);
     await waiting.waitFor("lock_waiting");
     expect(await health(waiting.base)).toMatchObject({
@@ -128,16 +134,14 @@ describe.skipIf(!testDatabaseUrl)("SIGTERM before the engine is ready", () => {
     expect(waiting.events.map((e) => e.event)).not.toContain("lock_acquired");
     expect(waiting.events.map((e) => e.event)).not.toContain("engine_ready");
     await eventually(
-      async () => (await connectionsTo(admin, db.name)) === 1, // only the old instance's
+      async () => (await connectionsTo(admin, db.name)) === 1, // only the holder's
       5_000,
       "the waiting process's connection to close",
     );
 
-    const oldHead = (await logState(db.url)).head;
-    old.signal("SIGTERM");
-    expect((await exitWithin(old, 10_000)).code).toBe(0);
-    expect(oldHead).toBeGreaterThanOrEqual(head);
-    await expectCleanAfterwards((await logState(db.url)).head);
+    await holder.query("SELECT pg_advisory_unlock($1)", [WRITER_LOCK]);
+    await holder.end();
+    await expectCleanAfterwards(head);
   }, 60_000);
 
   it("with the lock held, while replaying: exits at once, writes nothing, and the lock is freed", async () => {

@@ -4,8 +4,13 @@
  * - One dedicated connection, holding a session-level advisory lock, so only
  *   one engine process can ever write to the log. A second instance either
  *   fails at startup or, given a `LockWait`, waits a bounded time for the lock
- *   (a deploy, docs/adr/0009-deploys-with-a-single-writer.md). It reads nothing
- *   from the log until it holds the lock.
+ *   (a deploy, docs/adr/0009-deploys-with-a-single-writer.md). It reads and
+ *   writes nothing in the log until it holds the lock.
+ * - Handover. While it waits, that instance asks the holder for the lock with
+ *   a `NOTIFY` on every attempt. The holder `LISTEN`s on the connection that
+ *   holds the lock; asked, its host finishes its work and `handOver` releases
+ *   the lock, says so with a `NOTIFY` that wakes the waiter at once, and checks
+ *   that another process took it.
  * - While nobody uses the exchange, the host suspends the log: the lock is
  *   released and the connection closed, so the database can scale to zero.
  *   The next use reconnects, retakes the lock without waiting, and `resume`
@@ -19,6 +24,8 @@
  *   entries written after it (docs/adr/0006-startup-budget-and-snapshots.md).
  */
 
+import { randomUUID } from "node:crypto";
+
 import { z } from "zod";
 
 import {
@@ -28,14 +35,29 @@ import {
   parseEntry,
   retentionCutoff,
   type CommandLog,
+  type HandoverOutcome,
   type LogEntry,
   type Session,
   type StoredSnapshot,
 } from "./types.js";
 
-/** The subset of `pg.Client` (and PGlite) this module uses. */
+/** A notification as node-postgres delivers it. */
+interface Notification {
+  readonly channel: string;
+  readonly payload?: string | undefined;
+}
+
+/**
+ * The subset of `pg.Client` (and PGlite) this module uses. A connection with
+ * neither way to receive notifications still works, but cannot answer a
+ * handover request, as an instance from before handovers could not.
+ */
 export interface Queryable {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
+  /** PGlite: calls `callback` with the payload of each notification on `channel`. */
+  listen?(channel: string, callback: (payload: string) => void): Promise<unknown>;
+  /** node-postgres: once the connection has run `LISTEN`, each notification is an event. */
+  on?(event: "notification", listener: (message: Notification) => void): unknown;
 }
 
 /**
@@ -48,6 +70,7 @@ export interface Connector<C extends Queryable> {
 }
 
 const LockRow = z.object({ locked: z.boolean() });
+const HeldRow = z.object({ held: z.boolean() });
 const HeadRow = z.object({ head: z.coerce.number() });
 const SessionRow = z.object({
   id: z.coerce.number(),
@@ -65,6 +88,60 @@ async function select<T>(db: Queryable, schema: z.ZodType<T>, text: string, para
 }
 
 const WRITER_LOCK = 0x6d6c6162; // "mlab"
+
+/**
+ * The handover channel (ADR 0009). Payloads: `request <id>`, sent by a
+ * process waiting for the writer lock, with an id of its own; `released`,
+ * sent by the holder once it has let go. Notifications are per database, like
+ * the lock.
+ */
+const HANDOVER_CHANNEL = "marketlab_handover";
+const REQUEST = "request";
+const RELEASED = "released";
+/** How often a log that has released the lock checks whether another process took it. */
+const HANDOVER_CHECK_MS = 50;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Calls `handler` with the payload of every notification on the handover
+ * channel; false if the connection cannot receive notifications.
+ */
+async function listen(db: Queryable, handler: (payload: string) => void): Promise<boolean> {
+  if (db.listen) {
+    await db.listen(HANDOVER_CHANNEL, handler);
+    return true;
+  }
+  if (db.on) {
+    db.on("notification", (message) => {
+      if (message.channel === HANDOVER_CHANNEL) handler(message.payload ?? "");
+    });
+    await db.query(`LISTEN ${HANDOVER_CHANNEL}`);
+    return true;
+  }
+  return false;
+}
+
+const notify = (db: Queryable, payload: string) =>
+  db.query("SELECT pg_notify($1, $2)", [HANDOVER_CHANNEL, payload]);
+
+/** True if a session other than `db`'s holds the writer lock on this database. */
+async function lockHeldElsewhere(db: Queryable): Promise<boolean> {
+  // A single bigint key is stored as classid (high 32 bits), objid (low) and objsubid 1.
+  const [row] = await select(
+    db,
+    HeldRow,
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted
+          AND classid = 0 AND objid = $1 AND objsubid = 1
+          AND pid <> pg_backend_pid()
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+     ) AS held`,
+    [WRITER_LOCK],
+  );
+  return row?.held === true;
+}
 
 const MIGRATION = [
   `CREATE TABLE IF NOT EXISTS sessions (
@@ -128,31 +205,6 @@ export interface LockWait {
   readonly onWaiting?: (waitedMs: number) => void;
 }
 
-/**
- * Takes the writer lock, polling with `pg_try_advisory_lock` (never blocking
- * in the database) until `wait.timeoutMs`. Returns the milliseconds waited.
- */
-async function acquireWriterLock(db: Queryable, wait: LockWait | undefined): Promise<number> {
-  const started = Date.now();
-  let reportedAt = -Infinity;
-  for (;;) {
-    if (await tryWriterLock(db)) return Date.now() - started;
-    if (!wait) throw new LockHeldError("Another engine process holds the command-log lock");
-    const waited = Date.now() - started;
-    if (waited >= wait.timeoutMs) {
-      throw new LockWaitTimeoutError(
-        `Gave up after waiting ${String(waited)} ms for another engine process to release the command-log lock`,
-      );
-    }
-    if (waited - reportedAt >= (wait.reportEveryMs ?? 30_000)) {
-      reportedAt = waited;
-      wait.onWaiting?.(waited);
-    }
-    const pause = Math.min(wait.pollMs ?? 2_000, wait.timeoutMs - waited);
-    await new Promise((resolve) => setTimeout(resolve, pause));
-  }
-}
-
 export class PostgresLog<C extends Queryable = Queryable> implements CommandLog {
   readonly kind = "postgres";
   /** True after a reconnect until `resume` has checked the log's head. */
@@ -160,6 +212,15 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
   private connecting: Promise<C> | undefined;
   /** How long startup waited for the writer lock. */
   lockWaitedMs = 0;
+  /** Tells this process's own handover requests apart from another's. */
+  private readonly id = randomUUID();
+  /** Connections already listening on the handover channel (PGlite reuses one). */
+  private readonly listening = new WeakSet<C>();
+  private handoverListener: (() => void) | undefined;
+  /** While startup waits for the lock: wakes it to try again at once. */
+  private wakeWaiter: (() => void) | undefined;
+  /** The connection kept open during `handOver`, after the lock was released. */
+  private handingOver: C | undefined;
 
   private constructor(
     private readonly connector: Connector<C>,
@@ -204,18 +265,137 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
     wait?: LockWait,
   ): Promise<PostgresLog<D>> {
     const db = await connector.connect();
-    let waitedMs: number;
+    const log = new PostgresLog(connector, undefined, onClose);
     try {
-      waitedMs = await acquireWriterLock(db, wait);
+      await log.listenOn(db);
+      log.lockWaitedMs = await log.acquire(db, wait);
       for (const statement of MIGRATION) await db.query(statement);
       await pruneSessions(db, Date.now());
     } catch (error) {
       await connector.disconnect(db);
       throw error;
     }
-    const log = new PostgresLog(connector, db, onClose);
-    log.lockWaitedMs = waitedMs;
+    log.current = db;
     return log;
+  }
+
+  /**
+   * Takes the writer lock, polling with `pg_try_advisory_lock` (never blocking
+   * in the database) until `wait.timeoutMs`. After each failed attempt it asks
+   * the holder to hand the lock over. A notification reaches only the sessions
+   * listening when it is sent, so it asks again on every attempt. A `released`
+   * notification ends the pause early. Returns the milliseconds waited.
+   */
+  private async acquire(db: C, wait: LockWait | undefined): Promise<number> {
+    const started = Date.now();
+    let reportedAt = -Infinity;
+    /** `releases`: how often a holder has said it let go; `wake` ends the current pause. */
+    const signal: { releases: number; wake: () => void } = { releases: 0, wake: () => undefined };
+    this.wakeWaiter = () => {
+      signal.releases += 1;
+      signal.wake();
+    };
+    try {
+      for (;;) {
+        const releases = signal.releases;
+        if (await tryWriterLock(db)) return Date.now() - started;
+        if (!wait) throw new LockHeldError("Another engine process holds the command-log lock");
+        const waited = Date.now() - started;
+        if (waited >= wait.timeoutMs) {
+          throw new LockWaitTimeoutError(
+            `Gave up after waiting ${String(waited)} ms for another engine process to release the command-log lock`,
+          );
+        }
+        await notify(db, `${REQUEST} ${this.id}`);
+        if (waited - reportedAt >= (wait.reportEveryMs ?? 30_000)) {
+          reportedAt = waited;
+          wait.onWaiting?.(waited);
+        }
+        if (signal.releases !== releases) continue; // it let go since this attempt began
+        const pause = Math.min(wait.pollMs ?? 2_000, wait.timeoutMs - waited);
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, pause);
+          signal.wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        signal.wake = () => undefined;
+      }
+    } finally {
+      this.wakeWaiter = undefined;
+    }
+  }
+
+  /** Listens on the handover channel on `db`, once per connection. */
+  private async listenOn(db: C): Promise<void> {
+    if (this.listening.has(db)) return;
+    this.listening.add(db);
+    try {
+      await listen(db, (payload) => {
+        this.notified(db, payload);
+      });
+    } catch (error) {
+      this.listening.delete(db);
+      throw error;
+    }
+  }
+
+  private notified(db: C, payload: string): void {
+    if (payload === RELEASED) {
+      this.wakeWaiter?.();
+      return;
+    }
+    // Only the connection holding the lock answers, and never its own request.
+    const request = payload.startsWith(`${REQUEST} `) && payload !== `${REQUEST} ${this.id}`;
+    if (request && db === this.current) this.handoverListener?.();
+  }
+
+  onHandoverRequest(listener: () => void): void {
+    this.handoverListener = listener;
+  }
+
+  /**
+   * Releases the writer lock, tells waiting processes, and waits up to
+   * `waitMs` for one of them to take it, checking `pg_locks` without
+   * contending for the lock. A successor that took it ends the handover:
+   * the connection is closed and the log never writes again (any use would
+   * reconnect and find the lock held). If none did, the lock is taken back on
+   * the same connection and the next `resume` checks the log's head, in case
+   * one took it and let it go again. Until it ends, every other call fails
+   * with `LockHeldError`. Rejects, with the connection closed, if a query
+   * fails; PostgreSQL releases the lock with the connection.
+   */
+  async handOver(waitMs: number): Promise<HandoverOutcome> {
+    const db = this.current;
+    if (!db) throw new Error("The command log holds no lock to hand over");
+    this.current = undefined;
+    this.handingOver = db;
+    let outcome: HandoverOutcome = "taken";
+    try {
+      await db.query("SELECT pg_advisory_unlock($1)", [WRITER_LOCK]);
+      await notify(db, RELEASED);
+      const deadline = Date.now() + waitMs;
+      while (!(await lockHeldElsewhere(db))) {
+        if (Date.now() >= deadline) {
+          if (await tryWriterLock(db)) outcome = "kept";
+          break;
+        }
+        await sleep(HANDOVER_CHECK_MS);
+      }
+    } catch (error) {
+      this.handingOver = undefined;
+      await this.connector.disconnect(db).catch(() => undefined);
+      throw error;
+    }
+    this.handingOver = undefined;
+    if (outcome === "kept") {
+      this.current = db;
+      this.headUnchecked = true;
+    } else {
+      await this.connector.disconnect(db);
+    }
+    return outcome;
   }
 
   get connected(): boolean {
@@ -266,6 +446,11 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
    * connection would find the lock taken by the first.
    */
   private db(): Promise<C> {
+    if (this.handingOver) {
+      return Promise.reject(
+        new LockHeldError("The command log is being handed to another engine process"),
+      );
+    }
     if (this.current) return Promise.resolve(this.current);
     this.connecting ??= this.reconnect().finally(() => {
       this.connecting = undefined;
@@ -276,6 +461,7 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
   private async reconnect(): Promise<C> {
     const db = await this.connector.connect();
     try {
+      await this.listenOn(db);
       await takeWriterLock(db); // fail fast: never wait behind another writer
     } catch (error) {
       await this.connector.disconnect(db);

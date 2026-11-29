@@ -34,6 +34,7 @@ import type { Config } from "./config.js";
 import {
   ClientOrderIdReusedError,
   GuestLimitError,
+  HandingOverError,
   HostUnavailableError,
   SessionEndedError,
   type EngineHost,
@@ -228,6 +229,17 @@ const errorBody = (code: string, message: string, details?: unknown): ApiError =
   error: details === undefined ? { code, message } : { code, message, details },
 });
 
+/**
+ * Seconds a client should wait before retrying a 503 "unavailable": the work
+ * was refused before it reached the engine, so a retry is safe. A handover
+ * takes about a second here (ADR 0009); a restart takes longer, and clients
+ * keep retrying.
+ */
+export const RETRY_AFTER_S = 2;
+
+const HANDING_OVER =
+  "The exchange is moving to a new server; nothing was done. Try again in a moment.";
+
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { config, host, hub, instruments, logStream } = deps;
   const lifecycle = deps.lifecycle ?? { draining: false };
@@ -266,13 +278,19 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   // Shutdown has begun: refuse new work, and close each connection after its
   // response, including responses to requests that were already in flight.
-  // The same once another instance has taken over the command log.
-  const refusing = () => lifecycle.draining || host.superseded;
+  // The same while the command log is handed to another instance, and once
+  // another instance has it.
+  const refusing = () => lifecycle.draining || host.superseded || host.handingOver;
+  const unavailable = (reply: FastifyReply, message: string) =>
+    reply
+      .status(503)
+      .header("retry-after", String(RETRY_AFTER_S))
+      .send(errorBody("unavailable", message));
   app.addHook("onRequest", async (request, reply) => {
     if (!refusing()) return;
     void reply.header("connection", "close");
     if (request.url === "/api/health" || request.url.startsWith("/api/health?")) return;
-    return reply.status(503).send(errorBody("unavailable", "The exchange is restarting"));
+    return unavailable(reply, host.handingOver ? HANDING_OVER : "The exchange is restarting");
   });
 
   // gzip/brotli for JSON and static assets. The event stream is hijacked from
@@ -311,8 +329,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (error instanceof HttpError) {
       return reply.status(error.statusCode).send(errorBody(error.code, error.message));
     }
+    if (error instanceof HandingOverError) return unavailable(reply, HANDING_OVER);
     if (error instanceof HostUnavailableError) {
-      return reply.status(503).send(errorBody("unavailable", "The exchange is restarting"));
+      return unavailable(reply, "The exchange is restarting");
     }
     if (error instanceof SessionEndedError) {
       return reply
@@ -370,7 +389,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (!host.healthy || refusing()) void reply.status(503);
     return {
       status: refusing() ? "stopping" : host.healthy && violations === 0 ? "ok" : "degraded",
-      ...(host.superseded ? { reason: "another instance owns the command log" } : {}),
+      ...(host.superseded
+        ? { reason: "another instance owns the command log" }
+        : host.handingOver
+          ? { reason: "handing the command log to a new instance" }
+          : {}),
       session: host.session.id,
       seq: host.sequence,
       uptimeS: Math.round((Date.now() - host.startedAt) / 1000),

@@ -61,9 +61,10 @@ const Env = z.object({
     .min(1_000)
     .default(5 * 60_000),
   /**
-   * How long a starting instance waits for the previous one to release the
-   * command log (a deploy, ADR 0009) before giving up with exit code 1. Under
-   * Render's 15-minute limit for a new instance to become healthy.
+   * How long a starting instance waits for the previous one to hand over the
+   * command log (a deploy, ADR 0009) before giving up with exit code 1: the
+   * backstop for one that never answers. Under Render's 15-minute limit for a
+   * new instance to become healthy.
    */
   LOCK_WAIT_MS: z.coerce
     .number()

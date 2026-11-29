@@ -23,6 +23,10 @@
  *   made while idle are logged when activity returns or on shutdown, and lost
  *   in a crash before then, which costs no user any order or balance. See
  *   docs/adr/0007-idle-aware-persistence.md.
+ * - Handover. A newer instance waiting for the log (a deploy) asks for it; the
+ *   host refuses new work, finishes what is queued, logs and snapshots
+ *   everything, ends its streams and releases the lock, then stands down. See
+ *   docs/adr/0009-deploys-with-a-single-writer.md.
  * - Sessions. Once the session is `sessionMaxAgeMs` old and the host is idle,
  *   the next beat of the clock ends it and starts a fresh one in place, so an
  *   always-on server does not replay an ever-longer session. A restart does
@@ -71,6 +75,12 @@ export const IDLE_AFTER_MS = 5 * 60_000;
 const LATENCY_SAMPLES = 4_096;
 const SNAPSHOT_VERSION = 2;
 export const DEFAULT_SNAPSHOT_MS = 10 * 60_000;
+/**
+ * How long a host that released its log for a handover waits for the new
+ * instance to take it before taking it back: five of that instance's 2-second
+ * attempts, though a notification normally wakes it at once (ADR 0009).
+ */
+export const HANDOVER_WAIT_MS = 10_000;
 
 /** What a snapshot holds: the session engine (exchange and simulators) and the read models. */
 interface HostState {
@@ -124,23 +134,37 @@ export interface HostOptions {
    */
   readonly maxGuests?: number;
   /**
-   * Called once if, waking from an idle stretch, the host finds that another
-   * process has taken over the log (a deploy, ADR 0009). The host then refuses
-   * all work but is not failed: the process should wait to be stopped, not
-   * restart and contend for the log.
+   * Called once when another process owns the log from now on (a deploy,
+   * ADR 0009): this host handed it over (`HandedOverError`), or, waking from
+   * an idle stretch, found it taken. The host then refuses all work but is not
+   * failed: the process should wait to be stopped, not restart and contend for
+   * the log.
    */
   readonly onSuperseded?: (error: unknown) => void;
+  /** How long a handover waits for the new instance to take the log; default `HANDOVER_WAIT_MS`. */
+  readonly handoverWaitMs?: number;
 }
 
 /**
  * What the final flush on shutdown did: `saved` the pending ticks and a
- * snapshot, or `owned-elsewhere`: the log was suspended and another process
+ * snapshot; `handed-over`: it had already done so and given the log to a newer
+ * instance; or `owned-elsewhere`: the log was suspended and another process
  * has since taken it over, so this one must not write (ADR 0007).
  */
-export type FinalFlush = "saved" | "owned-elsewhere";
+export type FinalFlush = "saved" | "handed-over" | "owned-elsewhere";
 
 export class HostUnavailableError extends Error {
   override name = "HostUnavailableError";
+}
+
+/** Refused, unapplied, while the host hands its log to a newer instance: retry in a moment. */
+export class HandingOverError extends HostUnavailableError {
+  override name = "HandingOverError";
+}
+
+/** This host gave its log to a newer instance (ADR 0009); given to `onSuperseded`. */
+export class HandedOverError extends Error {
+  override name = "HandedOverError";
 }
 
 /** A command for an account that is not in the current session (it has rolled over). */
@@ -271,8 +295,11 @@ export class EngineHost {
   private idleStretch = false;
   /** True from the host suspending the log until a write has resumed it. */
   private logSuspended = false;
+  /** True from a handover request until the log is handed over or kept. */
+  private handoverRunning = false;
   private readonly listeners = new Set<(update: HostUpdate) => void>();
   private readonly sessionListeners = new Set<(sessionId: number) => void>();
+  private readonly handoverListeners = new Set<() => void>();
 
   private constructor(
     private readonly options: HostOptions,
@@ -381,6 +408,9 @@ export class EngineHost {
     }
 
     if (session.entries.length === 0) await host.serial(() => host.warmUp());
+    options.log.onHandoverRequest(() => {
+      void host.handOver();
+    });
     return host;
   }
 
@@ -399,6 +429,7 @@ export class EngineHost {
   // Lifecycle --------------------------------------------------------------
 
   startClock(): void {
+    if (this.superseded || this.handoverRunning) return;
     this.timer ??= setInterval(() => {
       void this.clockTick();
     }, this.options.tickMs);
@@ -530,6 +561,84 @@ export class EngineHost {
     return this.supersededBy !== undefined;
   }
 
+  /** True while the host hands its log to a newer instance: new work is refused. */
+  get handingOver(): boolean {
+    return this.handoverRunning;
+  }
+
+  /** Calls `listener` just before the host releases its log for a handover. */
+  onHandover(listener: () => void): () => void {
+    this.handoverListeners.add(listener);
+    return () => this.handoverListeners.delete(listener);
+  }
+
+  /**
+   * A newer instance asked for the command log (a deploy, ADR 0009). Hands it
+   * over with never more than one writer:
+   * 1. at once, refuses new work with `HandingOverError` (unapplied and
+   *    unlogged, so a client can safely retry) and stops the market clock;
+   * 2. in the write queue, so after every command already queued has been
+   *    applied and logged, logs the pending ticks and stores a final snapshot;
+   * 3. tells `onHandover` listeners (the stream hub ends every stream);
+   * 4. releases the lock and waits for the new instance to take it, then
+   *    stands down for good: superseded, refusing all work until stopped.
+   *
+   * If nobody takes the lock within `handoverWaitMs` (the new instance died,
+   * or the request was not from one), the host takes it back and carries on,
+   * provided nobody wrote to the log meanwhile. A request that finds the log
+   * already suspended changes nothing: the lock is free, and waking finds the
+   * takeover as before. Requests during a handover, or after shutdown has
+   * begun, are ignored. Never rejects.
+   */
+  handOver(): Promise<void> {
+    if (this.closing || this.failure !== undefined || this.handoverRunning) {
+      return Promise.resolve();
+    }
+    this.handoverRunning = true;
+    const clockWasRunning = this.timer !== undefined;
+    this.stopClock();
+    const started = performance.now();
+    const elapsed = () => Math.round(performance.now() - started);
+    const carryOn = (reason: string) => {
+      this.handoverRunning = false;
+      this.options.onEvent?.(
+        "handover_abandoned",
+        { session: this.session.id, seq: this.seq, reason, ms: elapsed() },
+        { level: "warn" },
+      );
+      if (clockWasRunning && !this.closing) this.startClock();
+    };
+    this.options.onEvent?.("handover_started", { session: this.session.id, seq: this.seq });
+    return this.serial(async () => {
+      if (this.closing || this.failure !== undefined) return; // shutdown or failure meanwhile
+      if (!this.options.log.connected) {
+        carryOn("the log was already released (idle)");
+        return;
+      }
+      await this.maybeFlushTicks(true);
+      await this.maybeSnapshot(true);
+      const last = {
+        session: this.session.id,
+        seq: this.seq,
+        stateHash: this.exchange.stateHash(),
+      };
+      for (const listener of this.handoverListeners) listener();
+      const outcome = await this.options.log.handOver(
+        this.options.handoverWaitMs ?? HANDOVER_WAIT_MS,
+      );
+      if (outcome === "taken") {
+        this.options.onEvent?.("handover_completed", { ...last, ms: elapsed() });
+        this.supersede(new HandedOverError("This instance handed the command log to a newer one"));
+        return;
+      }
+      await this.claimLog(); // nobody took it: retaken, and nobody wrote meanwhile?
+      carryOn("nobody took the log");
+    }).catch((error: unknown) => {
+      // A lost log already stood the host down or failed it, and said so.
+      if (!this.superseded && this.failure === undefined) this.fail(error);
+    });
+  }
+
   /**
    * Shutdown, step 1: refuse new commands, guest accounts and replay
    * checkpoints (they fail with `HostUnavailableError`, before reaching the
@@ -560,6 +669,7 @@ export class EngineHost {
    */
   finalFlush(): Promise<FinalFlush> {
     return this.serial(async () => {
+      if (this.supersededBy instanceof HandedOverError) return "handed-over";
       if (this.superseded) return "owned-elsewhere";
       if (this.failure !== undefined) {
         throw new HostUnavailableError("The command log is unavailable");
@@ -585,9 +695,18 @@ export class EngineHost {
     return this.finalFlush().catch(() => undefined);
   }
 
+  /** Why the host cannot take new work, or undefined if it can. */
+  private refusal(): HostUnavailableError | undefined {
+    if (this.closing) return new HostUnavailableError("The exchange is shutting down");
+    if (this.handoverRunning)
+      return new HandingOverError("The exchange is moving to a new instance");
+    return undefined;
+  }
+
   /** Throws if the host can no longer take new work. */
   private assertOpen(): void {
-    if (this.closing) throw new HostUnavailableError("The exchange is shutting down");
+    const refused = this.refusal();
+    if (refused) throw refused;
   }
 
   subscribe(listener: (update: HostUpdate) => void): () => void {
@@ -900,9 +1019,8 @@ export class EngineHost {
    * is exactly "the log up to `seq`, applied".
    */
   checkpoint(): Promise<{ seq: number; stateHash: string; commands: number }> {
-    if (this.closing) {
-      return Promise.reject(new HostUnavailableError("The exchange is shutting down"));
-    }
+    const refused = this.refusal();
+    if (refused) return Promise.reject(refused);
     this.lastActivityAt = this.now(); // a replay is starting
     return this.serial(async () => {
       await this.flush();
@@ -916,6 +1034,10 @@ export class EngineHost {
 
   /** Log entries after sequence `after`, for a replay. */
   readEntries(after: number, limit: number): Promise<LogEntry[]> {
+    // Reading would reconnect, and so contend for the lock, once it is released.
+    if (this.handoverRunning || this.superseded) {
+      return Promise.reject(new HandingOverError("The exchange is moving to a new instance"));
+    }
     this.lastActivityAt = this.now(); // reconnects a suspended log; keep it for a while
     return this.options.log.readEntries(this.session.id, after, limit);
   }

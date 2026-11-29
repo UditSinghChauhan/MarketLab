@@ -2,9 +2,9 @@
  * Process entry point: wires configuration, the command log, the engine host and HTTP.
  *
  * Startup listens at once, then waits for the command log's writer lock
- * (during a deploy, until the previous instance has gone idle and released
- * it, ADR 0009), then replays, and only then hands the port to the app. Until
- * that moment every request gets 503 and /api/health says why.
+ * (during a deploy, asking the previous instance to hand it over, ADR 0009),
+ * then replays, and only then hands the port to the app. Until that moment
+ * every request gets 503 and /api/health says why.
  */
 
 import { existsSync } from "node:fs";
@@ -17,7 +17,7 @@ import pg from "pg";
 import { buildApp, type Lifecycle } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createEventLog } from "./events.js";
-import { EngineHost, HostUnavailableError } from "./host.js";
+import { EngineHost, HandedOverError, HostUnavailableError } from "./host.js";
 import { INSTRUMENTS } from "./instruments.js";
 import { MemoryLog } from "./log/memory.js";
 import { connectionOptions } from "./log/connection.js";
@@ -87,7 +87,8 @@ async function openLog(): Promise<CommandLog> {
       },
       disconnect: (client) => client.end(),
     },
-    // During a deploy the previous instance holds the lock until it is idle.
+    // During a deploy the previous instance holds the lock until it hands it
+    // over (or, if it predates handovers, until it is idle).
     {
       timeoutMs: config.LOCK_WAIT_MS,
       onWaiting: (waitedMs) => {
@@ -142,10 +143,12 @@ async function main(): Promise<void> {
       console.warn(`${message}:`, error instanceof Error ? error.message : error);
     },
     onEvent: emit,
-    // A newer instance took the log while this one was idle (a deploy): refuse
-    // everything and wait for SIGTERM, rather than exit and contend for the log.
+    // A newer instance has the log (a deploy): this one handed it over, or it
+    // took the log while this one was idle. Refuse everything and wait for
+    // SIGTERM, rather than exit and contend for the log.
     onSuperseded: (error) => {
       hub.stop();
+      if (error instanceof HandedOverError) return; // handover_completed said so
       emit(
         "persistence_failed",
         { error: describeError(error), fatal: false },

@@ -103,7 +103,7 @@ An order's path:
 | Client order ids, at most once per id, not exactly-once | A retry after a lost reply is answered with the first order instead of placing another, within a session and the account's last 500 ids; an order that never reached the log is not placed until it is resent | [ADR 0004](docs/adr/0004-command-log.md)                                   |
 | Snapshots bound startup time                            | Replaying a day of ticks takes about a minute; a hashed snapshot plus the log's tail takes half a second                                                                                                      | [ADR 0006](docs/adr/0006-startup-budget-and-snapshots.md)                  |
 | The database idles when nobody is watching              | No writes and no open connection while idle, so a free serverless database lasts the month; users lose nothing                                                                                                | [ADR 0007](docs/adr/0007-idle-aware-persistence.md)                        |
-| A deploy waits for the old instance to go idle          | Render starts the new instance before stopping the old one, and only one process may write the log; the new one waits for the lock instead of failing                                                         | [ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)                  |
+| A deploy asks the old instance to hand over the log     | Render starts the new instance before stopping the old one, and only one process may write the log; the old one finishes its work, snapshots and lets go, so a deploy lands while people use the site         | [ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)                  |
 | Hand-drawn SVG chart, no chart library                  | Small data, full control, and the drawing rules are worth showing                                                                                                                                             | [PriceChart.tsx](apps/web/src/terminal/PriceChart.tsx)                     |
 | Server-sent events over WebSockets                      | Market data flows one way; commands are plain HTTP                                                                                                                                                            | [stream.ts](apps/api/src/stream.ts)                                        |
 | The browser can check the server                        | The inputs are public and the engine is pure, so the claim "state is a function of the log" is testable by anyone                                                                                             | [ADR 0005](docs/adr/0005-verified-replay.md)                               |
@@ -234,9 +234,10 @@ it protects is the shared market, from abuse and from forged requests.
   opaque guest ids ([Security](#security)).
 - **Cold starts on the free plan.** The first visit after about 15 quiet minutes
   waits for the server to wake ([DEPLOYMENT.md](DEPLOYMENT.md)).
-- **A deploy made while someone is using the site** finishes after they leave,
-  or Render cancels it and the old version keeps serving
-  ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)).
+- **A deploy pauses trading briefly.** While the old instance hands the log to
+  the new one, orders get `503` with `Retry-After` and streams reconnect: 0.7–1.4 s
+  locally, plus however long Render takes to switch traffic, which has
+  not been measured ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)).
 
 ## Run it locally
 
