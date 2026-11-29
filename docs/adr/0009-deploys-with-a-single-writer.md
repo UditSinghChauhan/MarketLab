@@ -3,7 +3,10 @@
 - Status: Accepted
 - Date: 2026-11-20
 - Amended: 2026-11-29. Deferral until idle became a cooperative handover,
-  after the deploys of #30–#33 failed in production.
+  after the deploys of #30–#33 failed in production. Later the same day:
+  pages served during a handover, a `handing_over` error code, recovery from
+  a dead successor, the lock holder named in `lock_waiting`, and no pooled
+  connections.
 
 ## Context
 
@@ -73,9 +76,15 @@ stands down. At no moment do two processes write.**
   only sessions that are listening when it is sent, so it asks again on every
   attempt. It also `LISTEN`s on that channel. A `released` notification ends
   its pause, so it tries again at once instead of up to 2 seconds later. It
-  logs `lock_waiting` at once and then every 30 seconds. Until it holds the
-  lock it touches no table: no read, no write, no migration
-  (`apps/api/src/log/postgres.ts`).
+  logs `lock_waiting` at once and then every 30 seconds, naming the current
+  holder's `application_name` and `backend_start`. Every log connection sets
+  `application_name` to `marketlab/<instance>/<commit>` (`RENDER_INSTANCE_ID`
+  or the host name; the first 7 characters of `RENDER_GIT_COMMIT`, or `dev`),
+  so the report says which instance, and which build, holds the lock. Until it
+  holds the lock it touches no table: no read, no write, no migration
+  (`apps/api/src/log/postgres.ts`). The holder lookup reads `pg_locks` joined
+  with `pg_stat_activity`, filtered to `current_database()`. Both are system
+  views, so this still holds.
 - **Give up in time.** After `LOCK_WAIT_MS` (default 14 minutes, under
   Render's 15) it logs `lock_waiting` with `gaveUp: true` and exits with code
   1. The deploy fails and the old instance keeps serving, untouched. This is
@@ -92,9 +101,14 @@ holds the lock, the host:
 1. **refuses new work at once.** Orders, cancels, new guests and replay reads
    fail with `HandingOverError`, before they reach the write queue, so they
    are never applied or logged. The app answers
-   `503 {"error":{"code":"unavailable",…}}` with `Retry-After: 2`. Health
-   answers `503 {"status":"stopping","reason":"handing the command log to a
-new instance"}`. It logs `handover_started` and stops the market clock.
+   `503 {"error":{"code":"handing_over",…}}` with `Retry-After: 2`: a code of
+   its own, because the client knows nothing was done. Other `503`s stay
+   `unavailable`, since a failed log write can leave the outcome unknown.
+   Only `/api/*` is refused: the web app's pages and assets are still served,
+   so a visitor sees the app's own "reconnecting" state rather than a JSON
+   error. Health answers `503 {"status":"stopping","reason":"handing the
+command log to a new instance"}`. It logs `handover_started` and stops the
+   market clock.
 2. **finishes what is queued.** Inside the single-writer queue, after every
    command already in it has been applied and logged.
 3. **logs the pending ticks and stores a final snapshot**, so the new instance
@@ -137,7 +151,9 @@ the better fit here:
 
 What it needs is a session that can `LISTEN`. That means a direct connection,
 which DEPLOYMENT.md already requires for the session-level lock: a
-transaction-mode pooler keeps neither.
+transaction-mode pooler keeps neither. In production the server refuses to
+start, with a message saying so, if the host contains `-pooler` or `LISTEN`
+fails, rather than run an instance that could never hand over.
 
 ## Why the handover is safe
 
@@ -156,10 +172,12 @@ transaction-mode pooler keeps neither.
   old instance's final hash, which `handover_completed` logs and the final
   snapshot stores.
 - **A command during the handover** either completes on the old instance
-  (`201`, in the log, in the new instance's state) or gets `503` with
-  `Retry-After`. It never vanishes. The web app treats any 5xx as "may have
-  been placed", and resending from the same form reuses its `clientOrderId`
-  (ADR 0004), which is safe either way.
+  (`201`, in the log, in the new instance's state) or gets `503`
+  `handing_over` with `Retry-After`. It never vanishes. The web app's hero
+  and order ticket wait for `Retry-After` and send the order once more with
+  the same `clientOrderId` (ADR 0004). If that is refused too, they show the
+  server's message: nothing was placed. Any other 5xx, or a retry whose own
+  outcome is unknown, is still reported as "may have been placed".
 
 ## What can still go wrong
 
@@ -170,11 +188,39 @@ transaction-mode pooler keeps neither.
   (ADR 0007), and logs `handover_abandoned` as a warning. Trading paused for
   those 10 seconds.
 - **The new instance takes the lock, then dies before it serves.** The old
-  instance has already stood down, so the site answers `503` until the
-  platform restarts a process. The old instance cannot safely take the lock
-  back later: it cannot tell a dead successor from a live one that is idle.
-  This was not tested on Render, and how Render treats a live instance whose
-  health answers 503 has not been checked.
+  instance has already stood down. It now checks every 10 seconds
+  (`SUCCESSOR_CHECK_MS`) whether any session holds the writer lock. Each check
+  is a short-lived connection that reads `pg_locks` and never takes the lock.
+  Free on two checks in a row, it logs `successor_lost` and exits with code 1.
+  The platform restarts it, and the restart takes the free lock and replays.
+  Measured with 500 ms checks: exit 0.8 s after the successor was killed. On
+  Render that is about 20 seconds of `503`, plus the restart. It does not take
+  the lock back itself: a dead successor and a live one that has gone idle
+  both leave the lock free. A successor goes idle only after five minutes
+  without a stream or an order, and the old instance is assumed to get
+  `SIGTERM` 60 seconds after the switch, so an idle successor should not meet
+  a superseded instance that is still running. If it does, the restarted
+  instance takes the free lock and the successor stands down when it wakes:
+  one writer still, but on the older build until the next deploy.
+- **A superseded instance kept a lock it had retaken.** Waking from idle,
+  an instance reconnects and takes the lock before checking the log's head.
+  If another instance had written meanwhile, it stood down but kept the lock,
+  so the other could never write again and the next deploy waited out
+  `LOCK_WAIT_MS`. It now releases the lock before standing down (found while
+  adding the check above; covered in `deploy.test.ts`).
+- **The extra instance after a failed deploy** (seen four times, see
+  "Production record, 2026-11-29") is not understood yet. If it is a copy of
+  the live build, it asks for the lock and the live instance hands over to
+  it. If it runs the failed build and that build has handover code, the
+  same happens. Either way the live instance stands down. If Render then
+  routes no traffic to the new holder, because the deploy has already failed,
+  the site answers `503` while that instance holds the lock. The successor
+  check does not help, since the lock is held. The hostnames will tell which
+  it is. Each deploy's instances share a hostname segment
+  (`srv-…-hibernate-<hash>-<id>`) that changes on every deploy, even of the
+  same commit. Now `lock_waiting` and `application_name` also name the
+  commit. Settling it needs a deliberately failed deploy. Until then no guard
+  is added, because the right guard depends on the answer.
 - **An old instance from before handovers.** It never hears the request, so
   the new instance waits until `LOCK_WAIT_MS` as before. Production was moved
   off such an instance with a second service (see "Production record,
@@ -197,12 +243,14 @@ quiet.**
 
 - **The 503 window** runs from the old instance refusing work until the new
   one is ready, and then until Render routes traffic to it. The first part is
-  measured below, at 0.7–1.4 seconds with production timings. Most of it is
-  the new instance building its HTTP app after the replay, not the handover
-  itself, which takes 50–200 ms. The second part is Render's
-  health-check interval and switch, which has not been measured. Until the
-  switch, requests that still reach the old instance get `503` in
-  milliseconds. The web app shows "reconnecting" for streams and retries.
+  measured below: 0.7–1.4 seconds in the first measurement, 0.16 seconds in
+  the second, on the same kind of setup. Most of the first was the new
+  instance building its HTTP app after the replay. The handover itself takes
+  20–200 ms. The second part is Render's health-check interval and switch,
+  which has not been measured. Until the switch, API requests that still
+  reach the old instance get `503` `handing_over` in milliseconds, while pages
+  load as usual. The web app shows "reconnecting" for streams, and retries an
+  order once.
 - **Bot ticks** are no longer lost on a deploy: the old instance logs them
   before letting go.
 - **The waiting instance keeps one database connection open** until it holds
@@ -217,6 +265,7 @@ production settings).
 | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Before the amendment: the old instance has a stream open                          | the new instance never gets the lock; exits 1 at `LOCK_WAIT_MS` (reproduced in-process, and in production after 14 m 50 s)                                                                                                                                                                     |
 | Handover with a stream open and a visitor trading, production timings, three runs | A released the log 49–201 ms after the request; B restored A's final snapshot in 22–55 ms (0 entries, same hash). A refused work for **658–1,423 ms** until B was ready, most of it B building its HTTP app (552–1,095 ms). The visitor got 2–7 orders answered 503, all with `Retry-After: 2` |
+| The same after the hardening (2026-11-29), production timings, three runs         | A handed over in 17–19 ms; B waited 18–20 ms for the lock and replayed 0 entries. A refused work for **163–165 ms** until B was ready. During that time A served `GET /` as `200 text/html`, and orders got `503` `handing_over` with `Retry-After: 2` (one queued order completed with `201`) |
 | The same in `apps/api/src/deploy.test.ts` (100 ms ticks)                          | the new instance waited 21 ms for the lock; old instance handed over in 21 ms; refused work 284 ms until the new one was ready; 3 orders got 503                                                                                                                                               |
 | In-process, B polling every 2 s (`apps/api/src/handover.test.ts`)                 | B ready 324 ms after asking, A refused work for 267 ms: woken by `released`, not by its next attempt                                                                                                                                                                                           |
 | The holder never answers (an instance from before handovers), `LOCK_WAIT_MS=3000` | the new instance exits 1 after 3,396 ms (including process start); the holder keeps the lock                                                                                                                                                                                                   |
@@ -266,11 +315,14 @@ and Render's own 15-minute limit are still assumed: the failed deploys ended
 at our `LOCK_WAIT_MS`, before it.
 
 **Not yet exercised:** a handover between two instances that both have this
-ADR's code. The first deploy from `main` after `503fa4d` is the first one.
-
-- First live handover (to be filled in from its deploy logs): `handover_started` to
-  `handover_completed` _ ms; `handover_completed` to `lock_acquired` _ ms;
-  `lock_acquired` to `engine_ready` _ ms; entries replayed _.
+ADR's code. The first deploy from `main` after `503fa4d` (`fa0a4bc`, #35, at
+20:51) did not hand over. The free plan had put the service to sleep: the
+last instance's last line was at 20:30, after `log_suspended` at 20:16. The
+new instance found the lock free (`lock_acquired`, `waitedMs: 27`) and
+replayed 0 entries from seq 892. The next deploy made while the site is in
+use will be the first handover. Watch for `handover_started` and
+`handover_completed` on the old instance, then `lock_acquired`,
+`replay_verified` and `engine_ready` on the new one.
 
 ## Alternatives considered
 
