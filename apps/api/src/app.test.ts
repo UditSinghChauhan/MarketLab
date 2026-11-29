@@ -323,6 +323,18 @@ describe("trading", () => {
     }
     expect(statuses.filter((s) => s === 429).length).toBeGreaterThan(0);
   });
+
+  it("answers a rate-limited request with rate_limited, its wait and Retry-After", async () => {
+    let res;
+    for (let i = 0; i < 11; i++) {
+      res = await app.inject({ method: "POST", url: "/api/session", remoteAddress: "10.9.9.10" });
+    }
+    expect(res?.statusCode).toBe(429);
+    const body = res?.json<{ error: { code: string; message: string } }>();
+    expect(body?.error.code).toBe("rate_limited");
+    expect(body?.error.message).toMatch(/^Too many requests; try again in \d+ (second|minute)s?$/);
+    expect(Number(res?.headers["retry-after"])).toBeGreaterThan(0);
+  });
 });
 
 describe("client address", () => {
