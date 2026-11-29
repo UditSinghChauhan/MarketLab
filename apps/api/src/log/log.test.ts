@@ -228,12 +228,16 @@ describe.skipIf(!url)("postgres single-writer lock", () => {
       { timeoutMs: 10_000, pollMs: 50, reportEveryMs: 200, onWaiting: (ms) => waits.push(ms) },
     );
     await new Promise((resolve) => setTimeout(resolve, 500));
-    // Still waiting: it has only tried for the lock and asked the holder to
-    // hand it over, never read, written or migrated anything.
+    // Still waiting: it has only tried for the lock, asked the holder to hand
+    // it over, and looked up who holds it (system views) for its reports. It
+    // never read, wrote or migrated anything.
     expect(queries.length).toBeGreaterThan(3);
     const attempts = queries.filter((q) => q.includes("pg_try_advisory_lock"));
     const requests = queries.filter((q) => q.includes("pg_notify"));
-    expect(attempts.length + requests.length).toBe(queries.length);
+    const lookups = queries.filter((q) => q.includes("pg_stat_activity"));
+    expect(attempts.length + requests.length + lookups.length).toBe(queries.length);
+    expect(lookups.length).toBe(waits.length); // one per report
+    expect(queries.some((q) => /log_entries|sessions|snapshots/.test(q))).toBe(false);
     expect(requests.length).toBeGreaterThanOrEqual(attempts.length - 1); // after each failed attempt
     expect(waits[0]).toBeLessThan(50); // reported at once...
     expect(waits.length).toBeGreaterThanOrEqual(2); // ...and again every reportEveryMs
