@@ -1,6 +1,23 @@
 import { defineConfig } from "vitest/config";
 
 /**
+ * Suites that boot PGlite (PostgreSQL compiled to WebAssembly). Each instance
+ * takes a few hundred megabytes and several seconds of CPU to start, so with
+ * one worker per core they starve each other, and the jsdom suites beside
+ * them, until tests time out (seen at 8 and 16 CPUs with 5 GB of memory).
+ * They run after the other in-process tests, two files at a time, with a
+ * timeout sized for a slow PGlite start rather than for unit tests.
+ */
+const DB_SUITES = [
+  "apps/api/src/handover.test.ts",
+  "apps/api/src/host.test.ts",
+  "apps/api/src/idle.test.ts",
+  "apps/api/src/log/log.test.ts",
+  "apps/api/src/log/retention.test.ts",
+  "apps/api/src/replay.test.ts",
+];
+
+/**
  * Suites that spawn the built server as real processes against PostgreSQL and
  * assert on wall-clock bounds (exit within seconds, takeover within one poll).
  * Run in parallel with everything else, they compete for the CPU and miss
@@ -19,9 +36,9 @@ export default defineConfig({
   // Web components use the automatic JSX runtime, like the Vite build.
   oxc: { jsx: { runtime: "automatic" } },
   test: {
-    // Some suites do real work: replaying whole sessions, or booting PGlite
-    // (Postgres in WebAssembly). Under coverage instrumentation on a shared CI
-    // runner they take several seconds, close to the 5 s default.
+    // Some suites do real work, such as replaying whole sessions. Under
+    // coverage instrumentation on a shared CI runner they take several
+    // seconds, close to the 5 s default.
     testTimeout: 20_000,
     projects: [
       {
@@ -29,7 +46,17 @@ export default defineConfig({
         test: {
           name: "unit",
           include: ["packages/*/src/**/*.test.ts", "apps/*/src/**/*.test.{ts,tsx}"],
-          exclude: ["**/node_modules/**", ...PROCESS_SUITES],
+          exclude: ["**/node_modules/**", ...DB_SUITES, ...PROCESS_SUITES],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "db",
+          include: DB_SUITES,
+          maxWorkers: 2,
+          testTimeout: 60_000,
+          sequence: { groupOrder: 1 },
         },
       },
       {
@@ -38,7 +65,7 @@ export default defineConfig({
           name: "process",
           include: PROCESS_SUITES,
           fileParallelism: false,
-          sequence: { groupOrder: 1 },
+          sequence: { groupOrder: 2 },
         },
       },
     ],
