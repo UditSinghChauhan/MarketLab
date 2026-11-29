@@ -94,6 +94,14 @@ export class LockHeldError extends Error {
   override name = "LockHeldError";
 }
 
+/** The session holding the writer lock, as `pg_stat_activity` shows it. */
+export interface LockHolder {
+  /** Its `application_name`: `marketlab/<instance>/<commit>` for an engine process. */
+  readonly applicationName: string;
+  /** When its connection was opened, ISO 8601. */
+  readonly backendStart: string;
+}
+
 /** Startup waited as long as it may for another process to release the writer lock. */
 export class LockWaitTimeoutError extends Error {
   override name = "LockWaitTimeoutError";

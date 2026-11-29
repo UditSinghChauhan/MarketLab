@@ -36,6 +36,7 @@ import {
   retentionCutoff,
   type CommandLog,
   type HandoverOutcome,
+  type LockHolder,
   type LogEntry,
   type Session,
   type StoredSnapshot,
@@ -221,8 +222,44 @@ export interface LockWait {
   readonly pollMs?: number;
   /** Between `onWaiting` calls; default thirty seconds. The first call is at once. */
   readonly reportEveryMs?: number;
-  /** Called while waiting, with the time waited so far. */
-  readonly onWaiting?: (waitedMs: number) => void;
+  /**
+   * Called while waiting, with the time waited so far and the session that
+   * holds the lock (null if it could not be read, or it was just released).
+   */
+  readonly onWaiting?: (waitedMs: number, holder: LockHolder | null) => void;
+}
+
+const HolderRow = z.object({
+  application_name: z.string(),
+  backend_start: z.coerce.date(),
+});
+
+/**
+ * The session holding the writer lock on this database: `pg_locks` joined with
+ * `pg_stat_activity`. Both are system views, so a process waiting for the lock
+ * still touches no table (ADR 0009). Null if nobody holds it, or the lookup
+ * fails: it only informs the `lock_waiting` report.
+ */
+async function lockHolder(db: Queryable): Promise<LockHolder | null> {
+  try {
+    const [row] = await select(
+      db,
+      HolderRow,
+      `SELECT a.application_name, a.backend_start
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.granted
+          AND l.classid = 0 AND l.objid = $1 AND l.objsubid = 1
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND a.datname = current_database()
+        LIMIT 1`,
+      [WRITER_LOCK],
+    );
+    return row
+      ? { applicationName: row.application_name, backendStart: row.backend_start.toISOString() }
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export class PostgresLog<C extends Queryable = Queryable> implements CommandLog {
@@ -329,7 +366,7 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
         await notify(db, `${REQUEST} ${this.id}`);
         if (waited - reportedAt >= (wait.reportEveryMs ?? 30_000)) {
           reportedAt = waited;
-          wait.onWaiting?.(waited);
+          if (wait.onWaiting) wait.onWaiting(waited, await lockHolder(db));
         }
         if (signal.releases !== releases) continue; // it let go since this attempt began
         const pause = Math.min(wait.pollMs ?? 2_000, wait.timeoutMs - waited);

@@ -419,6 +419,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       uptimeS: Math.round((Date.now() - host.startedAt) / 1000),
       persistence: deps.persistence,
       invariantViolations: violations,
+      watchers: host.watcherCount,
+      idleInS: host.idleInMs === null ? null : Math.ceil(host.idleInMs / 1000),
       replay: host.replay,
       engine: host.stats(),
     };

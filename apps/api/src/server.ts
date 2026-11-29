@@ -18,11 +18,12 @@ import { buildApp, type Lifecycle } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createEventLog } from "./events.js";
 import { EngineHost, HandedOverError, HostUnavailableError } from "./host.js";
+import { applicationName, renderVariables } from "./identity.js";
 import { INSTRUMENTS } from "./instruments.js";
 import { MemoryLog } from "./log/memory.js";
 import { connectionOptions } from "./log/connection.js";
 import { PostgresLog, writerLockHeld } from "./log/postgres.js";
-import { LockWaitTimeoutError, type CommandLog } from "./log/types.js";
+import { LockWaitTimeoutError, type CommandLog, type LockHolder } from "./log/types.js";
 import { closeServer, createStartingServer, listen } from "./starting.js";
 import { StreamHub } from "./stream.js";
 import { watchSuccessor } from "./successor.js";
@@ -105,6 +106,12 @@ function watchForSuccessor(options: pg.ClientConfig): void {
 
 /** The log's connection options, once `openLog` has read DATABASE_URL. */
 let clientOptions: pg.ClientConfig | undefined;
+/** Who held the writer lock at the last `lock_waiting` report. */
+let lastHolder: LockHolder | null = null;
+const holderFields = () => ({
+  holderApplicationName: lastHolder?.applicationName ?? null,
+  holderBackendStart: lastHolder?.backendStart ?? null,
+});
 
 async function openLog(): Promise<CommandLog> {
   if (!config.DATABASE_URL) {
@@ -112,7 +119,12 @@ async function openLog(): Promise<CommandLog> {
     console.warn("DATABASE_URL not set: using an in-memory command log (state is lost on restart)");
     return new MemoryLog();
   }
-  const options = connectionOptions(config.DATABASE_URL);
+  // Every log connection names this instance and its build, so whoever waits
+  // for the lock can say who holds it.
+  const options = {
+    ...connectionOptions(config.DATABASE_URL),
+    application_name: applicationName(),
+  };
   clientOptions = options;
   // The log closes its connection while the exchange is idle and opens a new
   // one when it is used again. A connection lost while open is fatal: the
@@ -131,8 +143,9 @@ async function openLog(): Promise<CommandLog> {
     // over (or, if it predates handovers, until it is idle).
     {
       timeoutMs: config.LOCK_WAIT_MS,
-      onWaiting: (waitedMs) => {
-        emit("lock_waiting", { waitedMs, timeoutMs: config.LOCK_WAIT_MS });
+      onWaiting: (waitedMs, holder) => {
+        lastHolder = holder;
+        emit("lock_waiting", { waitedMs, timeoutMs: config.LOCK_WAIT_MS, ...holderFields() });
       },
     },
   );
@@ -159,7 +172,12 @@ async function main(): Promise<void> {
     // the previous instance keeps serving.
     emit(
       "lock_waiting",
-      { waitedMs: config.LOCK_WAIT_MS, timeoutMs: config.LOCK_WAIT_MS, gaveUp: true },
+      {
+        waitedMs: config.LOCK_WAIT_MS,
+        timeoutMs: config.LOCK_WAIT_MS,
+        gaveUp: true,
+        ...holderFields(),
+      },
       { level: "error", message: describeError(error) },
     );
     await closeServer(server);
@@ -233,6 +251,8 @@ async function main(): Promise<void> {
     snapshotSeq: host.replay.snapshotSeq,
     persistence: log.kind,
     port,
+    applicationName: applicationName(),
+    renderVariables: renderVariables(),
   });
 }
 
