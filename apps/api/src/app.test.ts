@@ -79,6 +79,34 @@ describe("public market data", () => {
     expect(health).toMatchObject({ status: "ok", invariantViolations: 0, persistence: "memory" });
   });
 
+  it("says in health how many streams are open and when the exchange would go idle", async () => {
+    // Why an instance has not released the log can be answered from outside.
+    const time = clock();
+    const watched = await startHost(new MemoryLog(), time.now);
+    let streams = 0;
+    watched.watch(() => streams);
+    const served = await buildApp({
+      config: testConfig(),
+      host: watched,
+      hub: new StreamHub(watched, INSTRUMENTS),
+      instruments: INSTRUMENTS,
+      persistence: "memory",
+    });
+    const health = async () => (await served.inject("/api/health")).json<HealthResponse>();
+    try {
+      expect(await health()).toMatchObject({ watchers: 0, idleInS: 300 });
+      time.advance(120_000);
+      expect(await health()).toMatchObject({ watchers: 0, idleInS: 180 });
+      streams = 2; // never idle while anyone watches
+      expect(await health()).toMatchObject({ watchers: 2, idleInS: null });
+      streams = 0;
+      time.advance(10 * 60_000);
+      expect(await health()).toMatchObject({ watchers: 0, idleInS: 0 });
+    } finally {
+      await served.close();
+    }
+  });
+
   it("sets security headers", async () => {
     const res = await app.inject("/api/markets");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");

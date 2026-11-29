@@ -42,6 +42,8 @@ const exitWithin = (server: ServerProcess, ms: number): Promise<Exit> =>
   ]);
 
 const STARTING = { status: "starting", reason: "waiting for the previous instance" };
+/** The application_name of the connection that holds the lock in `holdLock`. */
+const OLD_INSTANCE = "marketlab/srv-old-abcde/7e0a08c";
 
 /** The latest session's log sequence numbers, in order. */
 const logSequence = (url: string) =>
@@ -137,7 +139,7 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
    * request, as an instance from before handovers did.
    */
   async function holdLock(url: string) {
-    holder = new pg.Client({ connectionString: url });
+    holder = new pg.Client({ connectionString: url, application_name: OLD_INSTANCE });
     await holder.connect();
     await holder.query("SELECT pg_advisory_lock($1)", [WRITER_LOCK]);
   }
@@ -266,6 +268,14 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect(waited).toBeLessThan(6_000);
     expect(next.events.map((e) => e.event)).not.toContain("lock_acquired");
     expect(next.events.at(-1)).toMatchObject({ event: "lock_waiting", gaveUp: true, level: 50 });
+    // Each report names who holds the lock, read from pg_locks and pg_stat_activity.
+    const waiting = next.events.filter((e) => e.event === "lock_waiting");
+    for (const report of waiting) {
+      expect(report).toMatchObject({
+        holderApplicationName: OLD_INSTANCE,
+        holderBackendStart: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) as unknown,
+      });
+    }
 
     // The holder was never disturbed, and the new instance left nothing behind.
     expect(await writerLockHolders(db.url)).toBe(1);
@@ -371,6 +381,25 @@ describe.skipIf(!testDatabaseUrl)("a deploy: two instances, one command log", ()
     expect((await exitWithin(old, 10_000)).code).toBe(0);
     next.signal("SIGTERM");
     expect((await exitWithin(next, 10_000)).code).toBe(0);
+  }, 60_000);
+
+  it("names its log connection marketlab/<instance>/<commit>, and says which RENDER_* variables it saw", async () => {
+    db = await createDatabase(admin);
+    const server = await start({
+      RENDER_INSTANCE_ID: "srv-test-2zcfw",
+      RENDER_GIT_COMMIT: "fa0a4bc1a64f242b42503924f661f8c0625c5a34",
+    });
+    const names = await withClient(db.url, async (client) => {
+      const { rows } = await client.query<{ name: string }>(
+        "SELECT application_name AS name FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+      );
+      return rows.map((r) => r.name);
+    });
+    expect(names).toEqual(["marketlab/srv-test-2zcfw/fa0a4bc"]);
+    expect(await server.waitFor("engine_ready")).toMatchObject({
+      applicationName: "marketlab/srv-test-2zcfw/fa0a4bc",
+      renderVariables: "RENDER_GIT_COMMIT,RENDER_INSTANCE_ID",
+    });
   }, 60_000);
 
   it("a superseded instance lets go of the lock it retook to check the log", async () => {

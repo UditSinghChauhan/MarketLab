@@ -33,6 +33,7 @@ import {
   LockWaitTimeoutError,
   type CommandLog,
   type HandoverOutcome,
+  type LockHolder,
 } from "./log/types.js";
 import { StreamHub } from "./stream.js";
 import { watchSuccessor } from "./successor.js";
@@ -544,6 +545,43 @@ describe.skipIf(!testDatabaseUrl)("handover between two instances on PostgreSQL"
     expect(a.host.active).toBe(true);
     expect(a.host.healthy).toBe(true);
     expect(names(a.events)).not.toContain("handover_started");
+  }, 30_000);
+
+  it("a waiting instance names the lock's holder: its application_name and when it connected", async () => {
+    db = await createDatabase(admin);
+    const holder = new pg.Client({
+      connectionString: db.url,
+      application_name: "marketlab/srv-old-abcde/7e0a08c",
+    });
+    await holder.connect();
+    try {
+      await holder.query("SELECT pg_advisory_lock($1)", [0x6d6c6162]);
+
+      const reports: { waitedMs: number; holder: LockHolder | null }[] = [];
+      await expect(
+        PostgresLog.connect(connector(db.url), {
+          timeoutMs: 1_000,
+          pollMs: 200,
+          reportEveryMs: 400,
+          onWaiting: (waitedMs, lockHolder) => {
+            reports.push({ waitedMs, holder: lockHolder });
+          },
+        }),
+      ).rejects.toBeInstanceOf(LockWaitTimeoutError);
+
+      expect(reports.length).toBeGreaterThanOrEqual(2);
+      const { rows } = await holder.query<{ started: Date }>(
+        "SELECT backend_start AS started FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+      );
+      for (const report of reports) {
+        expect(report.holder).toEqual({
+          applicationName: "marketlab/srv-old-abcde/7e0a08c",
+          backendStart: rows[0]?.started.toISOString(),
+        });
+      }
+    } finally {
+      await holder.end();
+    }
   }, 30_000);
 
   it("hands over within seconds while A has a watcher: one writer, nothing lost, same state", async () => {
