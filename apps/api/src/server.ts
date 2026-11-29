@@ -21,10 +21,11 @@ import { EngineHost, HandedOverError, HostUnavailableError } from "./host.js";
 import { INSTRUMENTS } from "./instruments.js";
 import { MemoryLog } from "./log/memory.js";
 import { connectionOptions } from "./log/connection.js";
-import { PostgresLog } from "./log/postgres.js";
+import { PostgresLog, writerLockHeld } from "./log/postgres.js";
 import { LockWaitTimeoutError, type CommandLog } from "./log/types.js";
 import { closeServer, createStartingServer, listen } from "./starting.js";
 import { StreamHub } from "./stream.js";
+import { watchSuccessor } from "./successor.js";
 
 const loaded = loadConfig();
 // Serve the web build next to this package by default (apps/web/dist), whether
@@ -67,6 +68,44 @@ interface Running {
 }
 let running: Running | undefined;
 
+/**
+ * After standing down, watches for the successor dying before it serves:
+ * the writer lock free on two checks in a row (ADR 0009). The process then
+ * exits with code 1, the platform restarts it, and the restart takes the free
+ * lock and replays. Each check is its own short-lived connection, which never
+ * takes the lock; a failed check is only a warning.
+ */
+function watchForSuccessor(options: pg.ClientConfig): void {
+  watchSuccessor({
+    everyMs: config.SUCCESSOR_CHECK_MS,
+    lockHeld: async () => {
+      const client = new pg.Client(options);
+      client.on("error", () => undefined); // reported by the failed query instead
+      try {
+        await client.connect();
+        return await writerLockHeld(client);
+      } finally {
+        await client.end().catch(() => undefined);
+      }
+    },
+    onError: (error) => {
+      console.warn("Could not check the command log's writer lock:", describeError(error));
+    },
+    onLost: (checks) => {
+      if (shuttingDown) return; // being stopped anyway
+      emit(
+        "successor_lost",
+        { checks, everyMs: config.SUCCESSOR_CHECK_MS },
+        { message: "nobody holds the command log; exiting so this instance restarts and replays" },
+      );
+      process.exit(1);
+    },
+  });
+}
+
+/** The log's connection options, once `openLog` has read DATABASE_URL. */
+let clientOptions: pg.ClientConfig | undefined;
+
 async function openLog(): Promise<CommandLog> {
   if (!config.DATABASE_URL) {
     if (config.NODE_ENV === "production") throw new Error("DATABASE_URL is required in production");
@@ -74,6 +113,7 @@ async function openLog(): Promise<CommandLog> {
     return new MemoryLog();
   }
   const options = connectionOptions(config.DATABASE_URL);
+  clientOptions = options;
   // The log closes its connection while the exchange is idle and opens a new
   // one when it is used again. A connection lost while open is fatal: the
   // engine may hold ticks the log does not, so the process restarts and replays.
@@ -148,6 +188,7 @@ async function main(): Promise<void> {
     // SIGTERM, rather than exit and contend for the log.
     onSuperseded: (error) => {
       hub.stop();
+      if (clientOptions) watchForSuccessor(clientOptions);
       if (error instanceof HandedOverError) return; // handover_completed said so
       emit(
         "persistence_failed",

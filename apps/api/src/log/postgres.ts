@@ -453,6 +453,10 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
     );
     const head = row?.head ?? 0;
     if (head !== expectedSeq) {
+      // Another process wrote while this one was away: it owns the log now.
+      // Let go of the lock this reconnect just took, or that process could
+      // never retake it, and this one never answers a handover request.
+      await this.suspend().catch(() => undefined);
       throw new LogHeadMovedError(
         `The command log changed while the engine was away: expected ${String(expectedSeq)} entries, found ${String(head)}`,
       );
