@@ -7,8 +7,8 @@ a Postgres write-ahead command log with exact replay, and a trading terminal
 that shows each order's path down to the microsecond. Your own browser can
 re-run the whole session and check the server's state hash.
 
-**[Live demo](https://marketlab-yyh5.onrender.com)** ·
-[Verified replay](https://marketlab-yyh5.onrender.com/replay) ·
+**[Live demo](https://marketlab-app.onrender.com)** ·
+[Verified replay](https://marketlab-app.onrender.com/replay) ·
 [Architecture](#architecture) · [Design decisions](#design-decisions)
 
 > Play money and fictional companies; no signup. The demo runs on Render's free
@@ -34,7 +34,7 @@ Playwright · axe. Deployed on Render and Neon, both in Singapore.
   exactly the same state. A database lock guarantees a single writer, and
   hash-checked snapshots keep a restart under a second however long the session.
 - **Verifiable in your browser.** The
-  [replay page](https://marketlab-yyh5.onrender.com/replay)
+  [replay page](https://marketlab-app.onrender.com/replay)
   ([source](apps/web/src/replay/Replay.tsx)) downloads the session's seed and command log, re-runs the same engine in a Web
   Worker, and compares state hashes with the server after every log entry. Then
   it scrubs through the session.
