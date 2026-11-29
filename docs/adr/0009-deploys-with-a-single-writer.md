@@ -254,6 +254,10 @@ From Render's logs and events. Times are IST.
   its normal shutdown. The new service took it 1.3 s later and replayed 0
   entries from the old instance's final snapshot (seq 870, state hash
   matched). The old service was then deleted.
+- **The health check path must be set by hand.** A service created in the
+  dashboard has none, and without it Render marks the new service live while
+  it is still waiting for the lock (it answers `503` "starting").
+  `marketlab-app` uses `/api/health`.
 
 Platform behaviour 1 (the new instance starts while the old one serves) and 2
 (traffic switches only to a healthy instance; a failed deploy leaves the old

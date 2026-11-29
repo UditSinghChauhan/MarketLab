@@ -157,7 +157,10 @@ returns the addresses involved.
     to a new service instead (done on 2026-11-29, ADR 0009):
     1. Create a second web service from the new build, with the same settings
        and environment as the old one. Copy `TOKEN_SECRET` rather than
-       generating a new one, or every guest is signed out.
+       generating a new one, or every guest is signed out. Set the health
+       check path to `/api/health`. The dashboard leaves it empty, and without
+       it Render marks the new service live while it is still waiting for the
+       lock (it answers `503` "starting").
     2. Let it start. It logs `lock_waiting` and answers `503` "starting".
     3. Within `LOCK_WAIT_MS` (14 minutes), suspend the old service. Its normal
        shutdown stores a final snapshot and releases the lock.
@@ -168,12 +171,14 @@ returns the addresses involved.
     The obvious alternatives all failed in production:
     - **Waiting until nobody is connected.** An open page reconnects its
       event stream within seconds of every restart (2–12 s), and one page
-      stayed connected for hours. The old instance did release the lock when
+      stayed connected for about 55 minutes, until the old service was
+      suspended. The old instance did release the lock when
       nobody was connected, but that cannot be scheduled.
     - **Ending its connection** (`pg_terminate_backend`). The process exited,
       Render restarted it in the same instance within 13 seconds, and it took
-      the lock again in 4 ms. It also breaks the single-writer guarantee
-      (ADR 0009, Alternatives considered): never use it.
+      the lock again in 4 ms. ADR 0009 rejects it: the old instance's last
+      writes race the new one's replay, and anything able to terminate other
+      backends could break the single-writer guarantee. Never use it.
     - **Suspending and resuming the old service.** Resume restarts the last
       successful deploy, which is the old build, and the open page reconnected
       12 seconds later.
