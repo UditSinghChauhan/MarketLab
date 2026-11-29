@@ -189,6 +189,60 @@ describe("OrderTicket", () => {
       },
     );
 
+    describe("refused during a handover (handing_over: definitely not placed)", () => {
+      const MOVING =
+        "The exchange is moving to a new server; nothing was done. Try again in a moment.";
+      /** Retry-After 0 keeps the test fast. */
+      const handingOver = () => {
+        fetchMock.mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { code: "handing_over", message: MOVING } }), {
+            status: 503,
+            headers: { "retry-after": "0" },
+          }),
+        );
+      };
+
+      it("retries once with the same id and confirms the order", async () => {
+        const { user, onResult } = setup();
+        handingOver();
+        respond(201, accepted);
+        await user.click(screen.getByRole("button", { name: /Buy 10 ORBT/ }));
+        expect(await screen.findByText("Bought 10 ORBT")).toBeInTheDocument();
+        expect(onResult).toHaveBeenCalledWith(accepted);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(sent(1)).toBe(sent(0));
+      });
+
+      it("shows the server's message if the retry is refused too, never 'may have been placed'", async () => {
+        const { user, onResult } = setup();
+        handingOver();
+        handingOver();
+        await user.click(screen.getByRole("button", { name: /Buy 10 ORBT/ }));
+        expect(await screen.findByText(MOVING)).toBeInTheDocument();
+        expect(screen.queryByText(/It may have been placed/)).not.toBeInTheDocument();
+        expect(onResult).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(sent(1)).toBe(sent(0));
+
+        // Nothing was placed: the next attempt is a new order.
+        respond(201, accepted);
+        await user.click(screen.getByRole("button", { name: /Buy 10 ORBT/ }));
+        await waitFor(() => {
+          expect(fetchMock).toHaveBeenCalledTimes(3);
+        });
+        expect(sent(2)).not.toBe(sent(0));
+      });
+
+      it("still says the outcome is unknown when the retry's own outcome is", async () => {
+        const { user } = setup();
+        handingOver();
+        respond(503, { error: { code: "unavailable", message: "The exchange is restarting" } });
+        await user.click(screen.getByRole("button", { name: /Buy 10 ORBT/ }));
+        expect(await screen.findByText(/It may have been placed/)).toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+    });
+
     it("uses a new id once the order's details change", async () => {
       const { user } = setup();
       fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));

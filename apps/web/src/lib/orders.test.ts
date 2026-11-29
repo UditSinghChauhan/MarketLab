@@ -11,6 +11,7 @@ import {
   outcomeUnknown,
   rejectMessage,
   replayedMessage,
+  retryIfHandingOver,
   sideLabel,
   statusLabel,
   typeLabel,
@@ -41,6 +42,67 @@ describe("client order ids", () => {
   it("count a success status with an unusable body as unknown, not as a handled order", () => {
     expect(outcomeUnknown(new UnexpectedResponseError(201))).toBe(true);
     expect(outcomeUnknown(new UnexpectedResponseError(200))).toBe(true);
+  });
+
+  it("count a handover refusal as known: it never reached the engine", () => {
+    expect(outcomeUnknown(new ApiRequestError(503, "handing_over", "x", null, 2_000))).toBe(false);
+    expect(outcomeUnknown(new ApiRequestError(503, "unavailable", "x", null, 2_000))).toBe(true);
+  });
+});
+
+describe("retryIfHandingOver", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const refused = (retryAfterMs: number | null) =>
+    new ApiRequestError(503, "handing_over", "moving", null, retryAfterMs);
+
+  it("sends once more after Retry-After, and only once", async () => {
+    vi.useFakeTimers();
+    const send = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(refused(2_000))
+      .mockResolvedValueOnce("placed");
+    const result = retryIfHandingOver(send);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toBe("placed");
+    expect(send).toHaveBeenCalledTimes(2);
+
+    send.mockReset().mockRejectedValue(refused(0));
+    await expect(retryIfHandingOver(send)).rejects.toThrow("moving");
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits 2 seconds without a usable Retry-After, and at most 10", async () => {
+    vi.useFakeTimers();
+    for (const [retryAfterMs, waited] of [
+      [null, 2_000],
+      [60_000, 10_000],
+    ] as const) {
+      const send = vi
+        .fn<() => Promise<string>>()
+        .mockRejectedValueOnce(refused(retryAfterMs))
+        .mockResolvedValueOnce("placed");
+      const result = retryIfHandingOver(send);
+      await vi.advanceTimersByTimeAsync(waited - 1);
+      expect(send).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toBe("placed");
+    }
+  });
+
+  it("does not retry anything else", async () => {
+    for (const error of [
+      new ApiRequestError(503, "unavailable", "x", null, 2_000),
+      new ApiRequestError(429, "rate_limited", "x", null, null),
+      new TypeError("Failed to fetch"),
+    ]) {
+      const send = vi.fn<() => Promise<string>>().mockRejectedValue(error);
+      await expect(retryIfHandingOver(send)).rejects.toBe(error);
+      expect(send).toHaveBeenCalledOnce();
+    }
   });
 });
 
