@@ -104,6 +104,13 @@ export class LogHeadMovedError extends Error {
   override name = "LogHeadMovedError";
 }
 
+/**
+ * How a handover ended (ADR 0009): `taken`, another process holds the writer
+ * lock now and this log is closed; `kept`, nobody took it in time, so this
+ * process holds it again and the next `resume` checks the log's head.
+ */
+export type HandoverOutcome = "taken" | "kept";
+
 export interface CommandLog {
   readonly kind: "postgres" | "memory";
   /**
@@ -138,6 +145,17 @@ export interface CommandLog {
    * than `RETENTION_DAYS` before `now`. The latest session is always kept.
    */
   pruneSessions(now: number): Promise<void>;
+  /**
+   * Sets what to do when another process, waiting for the writer lock, asks
+   * for it (a deploy, ADR 0009). Called only while this log holds the lock.
+   */
+  onHandoverRequest(listener: () => void): void;
+  /**
+   * Releases the writer lock for the process that asked for it, then waits
+   * up to `waitMs` for another process to take it. Nothing else may use the
+   * log meanwhile. If nobody does, takes the lock back (`kept`).
+   */
+  handOver(waitMs: number): Promise<HandoverOutcome>;
   close(): Promise<void>;
 }
 

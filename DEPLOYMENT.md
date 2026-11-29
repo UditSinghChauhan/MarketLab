@@ -104,50 +104,72 @@ returns the addresses involved.
 
 ## Configuration
 
-| Variable                 | Default  | Notes                                                                                                                                                                                          |
-| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`           | none     | Required in production. Direct Neon connection string.                                                                                                                                         |
-| `TOKEN_SECRET`           | none     | Required in production, 32+ characters. Rotating it signs every guest out.                                                                                                                     |
-| `TICK_MS`                | `600`    | Milliseconds between simulated market ticks.                                                                                                                                                   |
-| `WARMUP_MINUTES`         | `30`     | Minutes of history simulated when a new session starts.                                                                                                                                        |
-| `SESSION_HOURS`          | `24`     | A session this old ends at the next idle moment (or restart) and a fresh one starts; see [Market sessions](#operating-notes).                                                                  |
-| `SNAPSHOT_MINUTES`       | `10`     | Minutes between engine snapshots while the exchange is in use, which keep restarts fast. `0` turns them off.                                                                                   |
-| `LOG_LEVEL`              | `info`   | Fastify/pino log level.                                                                                                                                                                        |
-| `PUBLIC_URL`             | none     | The site's address, used for absolute URLs in link previews. On Render it defaults to the service's `onrender.com` address; set it when you add a custom domain.                               |
-| `CLIENT_IP_HEADER`       | none     | The header the proxy sets to the visitor's address, used to key rate limits. Set it only after [checking it](#check-the-client-address-header). `X-Forwarded-For` and `Forwarded` are refused. |
-| `MAX_GUESTS_PER_SESSION` | `500`    | Guest accounts one market session accepts; past it, new visitors get `503` "The demo is full until the market resets". Limits accounts only, not orders, snapshot size or command-log size.    |
-| `LOCK_WAIT_MS`           | `840000` | How long a starting instance waits for the previous one to release the command log before exiting with code 1. At most 900000: Render's 15-minute limit, assumed, not verified live.           |
-| `SHUTDOWN_DEADLINE_MS`   | `20000`  | Longest a graceful shutdown may take before the process exits with code 1. At most 29000, below Render's 30-second kill.                                                                       |
-| `IDLE_AFTER_MS`          | `300000` | Milliseconds without stream clients or activity before the engine suspends its log. Only the test suite lowers it.                                                                             |
-| `RATE_LIMIT_SCALE`       | `1`      | Multiplies every rate limit. Only the test suite raises it.                                                                                                                                    |
-| `PORT`                   | `8080`   | Render sets this automatically.                                                                                                                                                                |
+| Variable                 | Default  | Notes                                                                                                                                                                                                                                 |
+| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`           | none     | Required in production. Direct Neon connection string.                                                                                                                                                                                |
+| `TOKEN_SECRET`           | none     | Required in production, 32+ characters. Rotating it signs every guest out.                                                                                                                                                            |
+| `TICK_MS`                | `600`    | Milliseconds between simulated market ticks.                                                                                                                                                                                          |
+| `WARMUP_MINUTES`         | `30`     | Minutes of history simulated when a new session starts.                                                                                                                                                                               |
+| `SESSION_HOURS`          | `24`     | A session this old ends at the next idle moment (or restart) and a fresh one starts; see [Market sessions](#operating-notes).                                                                                                         |
+| `SNAPSHOT_MINUTES`       | `10`     | Minutes between engine snapshots while the exchange is in use, which keep restarts fast. `0` turns them off.                                                                                                                          |
+| `LOG_LEVEL`              | `info`   | Fastify/pino log level.                                                                                                                                                                                                               |
+| `PUBLIC_URL`             | none     | The site's address, used for absolute URLs in link previews. On Render it defaults to the service's `onrender.com` address; set it when you add a custom domain.                                                                      |
+| `CLIENT_IP_HEADER`       | none     | The header the proxy sets to the visitor's address, used to key rate limits. Set it only after [checking it](#check-the-client-address-header). `X-Forwarded-For` and `Forwarded` are refused.                                        |
+| `MAX_GUESTS_PER_SESSION` | `500`    | Guest accounts one market session accepts; past it, new visitors get `503` "The demo is full until the market resets". Limits accounts only, not orders, snapshot size or command-log size.                                           |
+| `LOCK_WAIT_MS`           | `840000` | How long a starting instance waits for the previous one to hand over the command log before exiting with code 1. A backstop for an instance that never answers. At most 900000: Render's 15-minute limit, assumed, not verified live. |
+| `SHUTDOWN_DEADLINE_MS`   | `20000`  | Longest a graceful shutdown may take before the process exits with code 1. At most 29000, below Render's 30-second kill.                                                                                                              |
+| `IDLE_AFTER_MS`          | `300000` | Milliseconds without stream clients or activity before the engine suspends its log. Only the test suite lowers it.                                                                                                                    |
+| `RATE_LIMIT_SCALE`       | `1`      | Multiplies every rate limit. Only the test suite raises it.                                                                                                                                                                           |
+| `PORT`                   | `8080`   | Render sets this automatically.                                                                                                                                                                                                       |
 
 ## Operating notes
 
 - **One instance only.** The engine is a single writer: only the process
-  holding the command log's lock writes. Don't scale the service horizontally;
-  extra instances would only ever wait.
-- **Deploys wait for the site to go quiet.** Render starts the new instance
-  while the old one still serves. The new one listens at once, but answers
-  `/api/health` with `503 {"status":"starting","reason":"waiting for the
-previous instance"}` until the old one has gone idle (five minutes after the
-  last visitor leaves) and released the log. It then replays the log (health
-  says "replaying the command log"), turns healthy, and Render switches
-  traffic to it. While it waits it logs `lock_waiting` every 30 seconds.
-  - If someone stays on the site for longer than `LOCK_WAIT_MS` (14 minutes),
-    the new instance gives up and exits with code 1, Render reports the deploy
-    as failed, and **the old version keeps serving**. Deploy again later.
-  - Between the takeover and the switch, a request that still reaches the old
-    instance gets `503` at once (the web app shows "Starting the exchange" and
-    retries); the old instance then waits for its `SIGTERM` and exits without
-    writing.
-  - This is deferral, not a zero-downtime handover
-    ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)). To deploy at
-    once, deploy when nobody is on the site.
+  holding the command log's lock writes. Don't scale the service
+  horizontally: a second instance would ask for the log and the first would
+  hand it over, so the newest instance always ends up the only one serving.
+- **Deploys hand the command log over.** Render starts the new instance while
+  the old one still serves
+  ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)):
+  1. The new instance listens at once and answers `/api/health` with
+     `503 {"status":"starting","reason":"waiting for the previous instance"}`.
+     Every 2 seconds it asks the old instance for the log (a PostgreSQL
+     `NOTIFY`) and logs `lock_waiting` every 30 seconds.
+  2. The old instance logs `handover_started`. From then on it refuses new
+     work with `503` and `Retry-After: 2`, and its health answers `503`
+     `"stopping"`. It finishes the orders already queued (each is logged
+     before its `201`), logs the pending ticks, stores a snapshot, ends its
+     event streams (browsers show "reconnecting" and retry) and releases the
+     log. It logs `handover_completed` with the last entry and state hash.
+  3. The new instance logs `lock_acquired`, restores that snapshot (health says
+     "replaying the command log"), logs `engine_ready` and turns healthy.
+     Render then switches traffic to it.
+
+  Measured locally with production timings, the old instance refuses work for
+  0.7–1.4 s before the new one is ready. Render's health-check interval and its switch come on top
+  and have not been measured. Until the switch, requests that reach the old
+  instance get `503` at once. It then waits for its `SIGTERM` and exits with
+  code 0 without writing (`finalFlush: "handed-over"`).
+
+  - **The first deploy of this change cannot hand over.** The instance it
+    replaces predates handovers and never hears the request, so this one
+    deploy behaves like the deploys of #30–#33: it fails after `LOCK_WAIT_MS`
+    if anyone has the site open, and the old version keeps serving. Deploy it
+    when nobody has the site open, or retry. Every later deploy hands over.
+  - If the old instance never answers (as above), the new one gives up after
+    `LOCK_WAIT_MS` (14 minutes), exits with code 1, Render reports the deploy
+    as failed, and **the old version keeps serving**.
+  - If nobody takes the log within 10 seconds of the old instance releasing it
+    (the new instance died while starting), the old instance takes it back and
+    carries on serving, logging `handover_abandoned` as a warning.
+  - If the new instance takes the log and then dies before it serves, the old
+    instance has already stood down: the site answers `503` until a process
+    is restarted. See ADR 0009, "What can still go wrong".
   - Render's sequence here (traffic switches once health is 200, a 15-minute
     limit for that, and `SIGTERM` to the old instance 60 seconds after the
     switch) is a platform assumption the design relies on, not something
     verified on a live deploy.
+
 - **Rate limits without `CLIENT_IP_HEADER`.** Until it is set, no proxy
   header is trusted, so every visitor arrives with the proxy's address and
   shares one set of limits (for the whole site: 10 new sessions a minute,

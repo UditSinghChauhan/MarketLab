@@ -2,6 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-11-20
+- Amended: 2026-11-29. Deferral until idle became a cooperative handover,
+  after the deploys of #30–#33 failed in production.
 
 ## Context
 
@@ -19,146 +21,232 @@ platform behaviour; it has not been checked on a live Render deploy:
 
 The 15-minute and 60-second figures below come from these assumptions.
 
-Until this change, a new instance that found the lock taken exited at
-startup. Measured on the built server: exit code 1 after 238 ms, never
-listening, with "Another engine process holds the command-log lock". So a
-deploy made while anyone was using the site failed. A deploy made while the old
-instance was idle went through, but the old instance then hit a fatal error on
-its next request, because waking it found the lock taken.
+Before this ADR, a new instance that found the lock taken exited at startup.
+Measured on the built server: exit code 1 after 238 ms, never listening, with
+"Another engine process holds the command-log lock".
 
-The new instance cannot make the old one stop. Nothing on the platform lets it
-signal the old process, and the old process holds the lock for as long as
-someone is using the exchange.
+### The first decision, and how it failed in production
+
+The first version of this ADR (2026-11-20) made the new instance **wait until
+the old one went idle**. Idle meant five minutes with no stream client and no
+order, after which the old instance released the lock. It assumed that "a
+deploy made while someone is on the site finishes only after they leave".
+
+That assumption failed in production. The production deploys of #30, #31, #32
+and #33 all failed after about 14 minutes 50 seconds. That is consistent with
+`LOCK_WAIT_MS` (14 minutes) running out, plus the build and the process
+start. The cause, confirmed in the code:
+
+- the landing page's hero opens an event stream as soon as the exchange is
+  ready (`apps/web/src/landing/HeroDemo.tsx`), and nothing closes it while
+  the page stays open, including in a background tab;
+- every stream is a watcher (`host.watch(() => hub.size)`), and a host with a
+  watcher is active (`EngineHost.active`), so it never suspends its log;
+- suspending was the only way the old instance released the lock, so the new
+  one polled until `LOCK_WAIT_MS` and exited with code 1.
+
+One open tab therefore blocked every deploy. It is reproduced in
+`apps/api/src/handover.test.ts`: host A has a watcher, so host B never gets the
+lock. The old instance cannot be made to stop from outside. The platform gives
+the new instance no way to signal it, and taking the lock away is unsafe (see
+Alternatives). So the old instance has to agree to stop.
 
 ## Decision
 
-**A new instance waits, for a bounded time, until the old instance goes idle
-and releases the lock. It answers health checks with 503 while it waits. An old
-instance that finds it has been superseded refuses all work and waits to be
-stopped.**
+**A new instance asks the old one for the command log. The old one finishes
+its work, stores a final snapshot, ends its streams, releases the lock and
+stands down. At no moment do two processes write.**
+
+### The new instance
 
 - **Listen at once.** The port opens before anything else. Until the lock is
-  held and the log replayed:
-  - `/api/health` answers `503 {"status":"starting","reason":…}`, with the
-    reason "waiting for the previous instance", then "replaying the command
-    log";
-  - every other request gets `503`.
+  held and the log replayed, `/api/health` answers
+  `503 {"status":"starting","reason":…}`, with the reason "waiting for the
+  previous instance", then "replaying the command log". Every other request
+  gets `503`. Health never queries the database. The same server is then
+  handed to the app, so the port never closes in between
+  (`apps/api/src/starting.ts`).
+- **Ask for the lock.** It tries `pg_try_advisory_lock` every 2 seconds.
+  After each failed attempt it sends `NOTIFY marketlab_handover` with the
+  payload `request <id>`, where the id is its own. A notification reaches
+  only sessions that are listening when it is sent, so it asks again on every
+  attempt. It also `LISTEN`s on that channel. A `released` notification ends
+  its pause, so it tries again at once instead of up to 2 seconds later. It
+  logs `lock_waiting` at once and then every 30 seconds. Until it holds the
+  lock it touches no table: no read, no write, no migration
+  (`apps/api/src/log/postgres.ts`).
+- **Give up in time.** After `LOCK_WAIT_MS` (default 14 minutes, under
+  Render's 15) it logs `lock_waiting` with `gaveUp: true` and exits with code
+  1. The deploy fails and the old instance keeps serving, untouched. This is
+     now a backstop, for an old instance that never answers: one from before
+     handovers.
+- **Take over.** Holding the lock, it restores the old instance's final
+  snapshot, replays the entries after it (normally none) and turns healthy.
 
-  Health never queries the database. The same server is then handed to the
-  app, so the port never closes in between (`apps/api/src/starting.ts`).
+### The old instance (`EngineHost.handOver`)
 
-- **Wait for the lock.** The new instance polls `pg_try_advisory_lock` every
-  2 seconds and logs `lock_waiting` at once and then every 30 seconds. It reads
-  nothing from the log (no migration, pruning, session or entries) until it
-  holds the lock.
-- **Give up in time.** After `LOCK_WAIT_MS` (default 14 minutes, under Render's 15) it logs `lock_waiting` with `gaveUp: true` and exits with code 1. The
-  deploy fails and the old instance keeps serving, untouched.
-- **The old instance stands down.** If waking from an idle stretch it finds the
-  lock taken, or the session's head moved, it is _superseded_:
-  - it refuses every request with `503`, and health answers
-    `503 {"status":"stopping","reason":"another instance owns the command log"}`;
-  - it closes its event streams, stops its clock and writes nothing. A
-    stream cannot be open when the old instance releases the lock (a watcher
-    keeps it active), but one can connect to it afterwards; that stream's own
-    wake-up is what finds the takeover, and it is closed straight away
-    (tested: closed 68 ms after it opened);
-  - it does not exit. It logs one `persistence_failed` warning with
-    `fatal: false` and waits for `SIGTERM`, then exits 0 without writing
-    (`finalFlush: "owned-elsewhere"`).
+The lock's own connection `LISTEN`s on `marketlab_handover`. Asked, while it
+holds the lock, the host:
 
-  Exiting would make the platform restart it, and the restarted process would
-  contend for the log again.
+1. **refuses new work at once.** Orders, cancels, new guests and replay reads
+   fail with `HandingOverError`, before they reach the write queue, so they
+   are never applied or logged. The app answers
+   `503 {"error":{"code":"unavailable",…}}` with `Retry-After: 2`. Health
+   answers `503 {"status":"stopping","reason":"handing the command log to a
+new instance"}`. It logs `handover_started` and stops the market clock.
+2. **finishes what is queued.** Inside the single-writer queue, after every
+   command already in it has been applied and logged.
+3. **logs the pending ticks and stores a final snapshot**, so the new instance
+   replays almost nothing.
+4. **ends every event stream.** The web app already treats a closed stream
+   as "reconnecting" and retries, and reaches the new instance once Render
+   routes to it.
+5. **releases the lock** and sends `NOTIFY marketlab_handover, 'released'`.
+   It then watches `pg_locks` every 50 ms, without contending for the lock,
+   until another session holds it. It logs `handover_completed` with the last
+   entry and its state hash, closes the connection, and enters the existing
+   superseded state. There it refuses everything, writes nothing, and waits
+   for `SIGTERM`, then exits with code 0 (`finalFlush: "handed-over"`).
 
-- A signal while the new instance is still waiting or replaying closes the
-  server and exits 0 at once, without serving and without writing. PostgreSQL
-  releases the writer lock when it notices the connection has gone: at once
-  if the backend is idle, otherwise when its current query ends. Tested with a
-  replay query held on a table lock: the lock was still held after the
-  process had exited, and freed 20–30 ms after the query could finish. A
-  successor waiting for the lock simply polls until then. The same holds for
-  a crash, so no cancellation is built for it. A signal that arrives while
-  the app is being built takes effect just after readiness (building the app
-  does not wait on I/O), through the normal graceful shutdown.
+Exiting at once instead would make the platform restart it, and the restarted
+process would contend for the log again.
 
-## Why waiting is safe
+A signal to the new instance while it waits or replays closes its server and
+exits at once, without writing. PostgreSQL releases the lock when it notices
+the connection has gone.
 
-There is never more than one writer, and the new instance starts from
-everything the old one logged.
+### Notification, not a polled row
 
-- **One writer.** The new instance writes only after it holds the lock. The old
-  instance writes again only after it retakes the lock (`pg_try_advisory_lock`,
-  which fails at once rather than waits) and finds the session's head unchanged
-  (ADR 0007). Once the new instance holds the lock, the old one can do neither.
+A request row in a table both instances can see would also work. `NOTIFY` is
+the better fit here:
+
+- **A request cannot outlive its sender.** A row stays after the waiting
+  instance gives up, crashes or is cancelled, so the holder would need to
+  check that the requester is still alive or expire the row. A notification
+  exists only while it is delivered, and the waiter repeats it every 2
+  seconds anyway.
+- **The waiter still writes nothing before it holds the lock.** A row would
+  be the first write by a process that does not own the log. A notification
+  touches no table, so "nothing before the lock" stays true.
+- **No polling on the holder.** A row needs the active instance to query for
+  it, every second or two, for as long as it runs. A notification arrives on
+  the connection it already holds, at no cost until a deploy.
+- **It is per database, like the lock**, so two databases on one server
+  cannot interfere.
+
+What it needs is a session that can `LISTEN`. That means a direct connection,
+which DEPLOYMENT.md already requires for the session-level lock: a
+transaction-mode pooler keeps neither.
+
+## Why the handover is safe
+
+- **One writer.** The old instance writes only while it holds the lock, and
+  its last write happens before it releases the lock, inside its write queue.
+  While the lock is released, any use of its log fails with `LockHeldError`
+  instead of reconnecting, so a stray read cannot retake the lock behind the
+  new instance's back. The new instance writes only once it holds the lock.
   The gap-free `(session_id, seq)` primary key would refuse an interleaved
-  write even if both checks were somehow passed.
-- **Nothing a user did is lost.** Before the old instance releases the lock it
-  flushes its pending ticks and stores a snapshot. Every order and balance is
-  therefore in the log the new instance replays. Tested: the new instance
-  replays the whole log and reaches the same state hash as the old instance's
-  last snapshot.
-- **What is lost** is what ADR 0007 already accepts: bot ticks the old instance
-  simulated while idle, after its last write.
+  write even so.
+- **No log entry lost or duplicated.** Commands that reached the queue before
+  the request finish on the old instance and are logged once. Commands after
+  it are refused before the queue, never applied, and never logged. The new
+  instance continues from the old one's last sequence number.
+- **The same state.** The new instance's state hash after replay equals the
+  old instance's final hash, which `handover_completed` logs and the final
+  snapshot stores.
+- **A command during the handover** either completes on the old instance
+  (`201`, in the log, in the new instance's state) or gets `503` with
+  `Retry-After`. It never vanishes. The web app treats any 5xx as "may have
+  been placed", and resending from the same form reuses its `clientOrderId`
+  (ADR 0004), which is safe either way.
+
+## What can still go wrong
+
+- **Nobody takes the lock.** The new instance died after asking, or the
+  request did not come from one at all. After 10 seconds
+  (`HANDOVER_WAIT_MS`) the old instance takes the lock back. It resumes only
+  if the session's head is unchanged, the same check as waking from idle
+  (ADR 0007), and logs `handover_abandoned` as a warning. Trading paused for
+  those 10 seconds.
+- **The new instance takes the lock, then dies before it serves.** The old
+  instance has already stood down, so the site answers `503` until the
+  platform restarts a process. The old instance cannot safely take the lock
+  back later: it cannot tell a dead successor from a live one that is idle.
+  This was not tested on Render, and how Render treats a live instance whose
+  health answers 503 has not been checked.
+- **An old instance from before handovers.** It never hears the request, so
+  the new instance waits until `LOCK_WAIT_MS` as before. This applies to the
+  one deploy that ships this change. After it, every instance answers.
+- **A request while the old instance is idle** changes nothing. Its log is
+  suspended and the lock is free, so the new instance takes it on its first
+  attempt. The old one finds the takeover when it next wakes and stands down,
+  as before.
+- **`SIGTERM` during a handover.** Shutdown waits for the handover in the
+  write queue, then skips its final flush (`handed-over`), well within the
+  20-second shutdown deadline.
+- **Two instances at once** (a second one started by mistake). The later one
+  asks and the first hands over, so the newest ends up the only writer. Run
+  one instance.
 
 ## The cost, stated plainly
 
-**This is deferral until the old instance is idle, not a zero-downtime
-handover.**
+**A deploy now pauses trading briefly instead of waiting for the site to go
+quiet.**
 
-- **A deploy made while someone is on the site finishes only after they
-  leave.** The old instance goes idle five minutes after the last stream
-  closes and the last order, and the new instance takes over within one poll
-  (2 s) plus its replay.
-- **If they stay longer than `LOCK_WAIT_MS`**, the deploy fails and the old
-  version keeps serving. It has to be deployed again later.
-- **The handover window answers 503.** The window runs from the moment the new
-  instance takes the lock until Render routes traffic to it, and then while
-  the old instance waits 60 seconds for its `SIGTERM`. A request that still
-  reaches the old instance gets 503 in milliseconds, not a hang. The web app
-  treats 503 as "starting" and retries. Market data the old instance already
-  serves from memory is stale only until its next write attempt, which is
-  when it notices.
-- **The waiting instance keeps one database connection open,** so a deploy
-  made during use keeps Neon's compute awake while it waits. The old instance
-  is active then anyway.
+- **The 503 window** runs from the old instance refusing work until the new
+  one is ready, and then until Render routes traffic to it. The first part is
+  measured below, at 0.7–1.4 seconds with production timings. Most of it is
+  the new instance building its HTTP app after the replay, not the handover
+  itself, which takes 50–200 ms. The second part is Render's
+  health-check interval and switch, which has not been measured. Until the
+  switch, requests that still reach the old instance get `503` in
+  milliseconds. The web app shows "reconnecting" for streams and retries.
+- **Bot ticks** are no longer lost on a deploy: the old instance logs them
+  before letting go.
+- **The waiting instance keeps one database connection open** until it holds
+  the lock, a few seconds now.
 
 ## Measured
 
-Two built servers against one PostgreSQL 16 database (local Docker), from
-`apps/api/src/deploy.test.ts`:
+Local PostgreSQL 16 (Docker), two built servers (`node dist/server.js`,
+production settings).
 
-| Case                                                                   | Result                                                                                                                                  |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| Before this change: new instance started while the old one is active   | exit 1 after 238 ms, never listened                                                                                                     |
-| New instance while the old one is in use (a stream open)               | listening, health `503 starting`; no lock taken                                                                                         |
-| The visitor leaves; the old instance suspends after its idle threshold | the new instance ready **1,828 ms** later (lock poll + replay); waited 4,017 ms in all; replayed every entry to the old instance's hash |
-| The old instance never goes idle, `LOCK_WAIT_MS=3000`                  | the new instance exits 1 after 3,452 ms (including process start); the old one still serves and logs orders                             |
-| A request reaching the old instance after the takeover                 | `503` in **39 ms**; no fatal error; `SIGTERM` exits 0 and writes nothing                                                                |
-| `SIGTERM` while still waiting for the lock                             | exit 0 at once                                                                                                                          |
+| Case                                                                              | Result                                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Before the amendment: the old instance has a stream open                          | the new instance never gets the lock; exits 1 at `LOCK_WAIT_MS` (reproduced in-process, and in production after 14 m 50 s)                                                                                                                                                                     |
+| Handover with a stream open and a visitor trading, production timings, three runs | A released the log 49–201 ms after the request; B restored A's final snapshot in 22–55 ms (0 entries, same hash). A refused work for **658–1,423 ms** until B was ready, most of it B building its HTTP app (552–1,095 ms). The visitor got 2–7 orders answered 503, all with `Retry-After: 2` |
+| The same in `apps/api/src/deploy.test.ts` (100 ms ticks)                          | the new instance waited 21 ms for the lock; old instance handed over in 21 ms; refused work 284 ms until the new one was ready; 3 orders got 503                                                                                                                                               |
+| In-process, B polling every 2 s (`apps/api/src/handover.test.ts`)                 | B ready 324 ms after asking, A refused work for 267 ms: woken by `released`, not by its next attempt                                                                                                                                                                                           |
+| The holder never answers (an instance from before handovers), `LOCK_WAIT_MS=3000` | the new instance exits 1 after 3,396 ms (including process start); the holder keeps the lock                                                                                                                                                                                                   |
+| A request reaching the old instance after the takeover                            | `503` in 20–40 ms; `SIGTERM` exits 0 and writes nothing                                                                                                                                                                                                                                        |
+| `SIGTERM` while still waiting for the lock                                        | exit 0 at once                                                                                                                                                                                                                                                                                 |
+
+The tests also check each invariant directly. The log's sequence numbers are
+gap-free across the handover. Every order answered with anything but `503` is
+in the log exactly once. The new instance's replay hash equals the old one's
+final hash. The old instance refuses orders, guests, replays and streams
+afterwards. An order queued before the request completes on the old instance,
+and one sent during the handover is refused and appears nowhere.
 
 ## Alternatives considered
 
-- **Fail at startup (the old behaviour).** Simple and safe, but every deploy
+- **Fail at startup (before this ADR).** Simple and safe, but every deploy
   made during use fails, and an idle old instance crashed on its next request.
+- **Wait until the old instance is idle (this ADR's first decision).** Safe,
+  and it needs no cooperation from the old instance. But one open tab blocks
+  it, which made every production deploy fail. It remains the behaviour
+  towards an old instance that cannot answer, with `LOCK_WAIT_MS` as the
+  backstop.
 - **Block in `pg_advisory_lock`.** The same wait without polling, but the
   database holds the waiting backend with no timeout of our choosing, and
-  there is no progress to log. Polling `pg_try_advisory_lock` gives both.
+  there is no progress to log or point at which to ask for a handover.
 - **Let the new instance take the lock away** (`pg_terminate_backend` on the
   old instance's connection). The old instance would treat its lost
   connection as fatal and restart. Its last writes would race the new
   instance's replay. And anything able to terminate other backends can also
   break the single-writer guarantee.
-
-## Future work: explicit handover
-
-A real handover would let a deploy finish while people are on the site:
-
-1. the new instance asks the old one to hand over, for example with a
-   `NOTIFY` or a row both can see;
-2. the old instance stops taking orders, flushes, stores a snapshot and
-   releases the lock;
-3. the new instance replays from that snapshot and starts serving.
-
-The 503 window would shrink to the replay time, about half a second with a
-fresh snapshot (ADR 0006). It needs the old instance to listen for the
-request while active, a timeout for an old instance that never answers, and
-a test of both sides failing midway. Not built here.
+- **A polled request row.** Workable; see "Notification, not a polled row"
+  for why it was not chosen.
+- **Close the hero's stream when the tab is hidden.** It would shorten the
+  wait in some cases, but a visible tab, or the terminal in use, would still
+  block a deploy indefinitely.
