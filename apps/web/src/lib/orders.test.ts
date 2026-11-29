@@ -71,7 +71,9 @@ describe("retryIfHandingOver", () => {
     expect(send).toHaveBeenCalledTimes(2);
 
     send.mockReset().mockRejectedValue(refused(0));
-    await expect(retryIfHandingOver(send)).rejects.toThrow("moving");
+    const twice = expect(retryIfHandingOver(send)).rejects.toThrow("moving");
+    await vi.advanceTimersByTimeAsync(0);
+    await twice;
     expect(send).toHaveBeenCalledTimes(2);
   });
 

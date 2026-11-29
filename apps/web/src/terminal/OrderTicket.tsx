@@ -29,6 +29,7 @@ import {
   outcomeUnknown,
   rejectMessage,
   replayedMessage,
+  retryIfHandingOver,
 } from "../lib/orders";
 import { useClientOrderId } from "../lib/useClientOrderId";
 import { Kbd } from "../ui/Panel";
@@ -181,13 +182,16 @@ export function OrderTicket({
     }
     setPending(true);
     try {
-      const result = await api<CommandResult>("/api/orders", {
-        method: "POST",
-        body: { ...parsed.data, clientOrderId: clientOrderIds.next(parsed.data) },
-        token,
-        allow: [422],
-        validate: isCommandResult,
-      });
+      const body = { ...parsed.data, clientOrderId: clientOrderIds.next(parsed.data) };
+      const result = await retryIfHandingOver(() =>
+        api<CommandResult>("/api/orders", {
+          method: "POST",
+          body,
+          token,
+          allow: [422],
+          validate: isCommandResult,
+        }),
+      );
       setFeedback(
         result.replayed
           ? { tone: result.ok ? "ok" : "error", text: replayedMessage(result) }
