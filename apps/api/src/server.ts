@@ -21,7 +21,7 @@ import { EngineHost, HandedOverError, HostUnavailableError } from "./host.js";
 import { applicationName, renderVariables } from "./identity.js";
 import { INSTRUMENTS } from "./instruments.js";
 import { MemoryLog } from "./log/memory.js";
-import { connectionOptions } from "./log/connection.js";
+import { assertDirectConnection, connectionOptions } from "./log/connection.js";
 import { PostgresLog, writerLockHeld } from "./log/postgres.js";
 import { LockWaitTimeoutError, type CommandLog, type LockHolder } from "./log/types.js";
 import { closeServer, createStartingServer, listen } from "./starting.js";
@@ -119,6 +119,9 @@ async function openLog(): Promise<CommandLog> {
     console.warn("DATABASE_URL not set: using an in-memory command log (state is lost on restart)");
     return new MemoryLog();
   }
+  const production = config.NODE_ENV === "production";
+  // A pooler would leave deploys unable to hand over, silently: refuse it.
+  if (production) assertDirectConnection(config.DATABASE_URL);
   // Every log connection names this instance and its build, so whoever waits
   // for the lock can say who holds it.
   const options = {
@@ -148,6 +151,8 @@ async function openLog(): Promise<CommandLog> {
         emit("lock_waiting", { waitedMs, timeoutMs: config.LOCK_WAIT_MS, ...holderFields() });
       },
     },
+    // Without LISTEN this instance could never hear a deploy ask for the log.
+    { requireNotifications: production },
   );
 }
 

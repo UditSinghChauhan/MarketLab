@@ -105,6 +105,26 @@ const HANDOVER_CHECK_MS = 50;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * The log's connection cannot `LISTEN`, so this process could never hear a
+ * deploy ask for the log: typically a transaction-mode pooler (ADR 0009).
+ */
+export class NotificationsUnavailableError extends Error {
+  override name = "NotificationsUnavailableError";
+}
+
+/** Options for opening the log, beyond waiting for the lock. */
+export interface OpenOptions {
+  /**
+   * Refuse to open on a connection that cannot `LISTEN` for handover
+   * requests (production), instead of opening one that could never hand over.
+   */
+  readonly requireNotifications?: boolean;
+}
+
+const LISTEN_HINT =
+  "handovers need a direct connection to PostgreSQL, not a pooler (DEPLOYMENT.md)";
+
+/**
  * Calls `handler` with the payload of every notification on the handover
  * channel; false if the connection cannot receive notifications.
  */
@@ -308,23 +328,37 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
   static connect<D extends Queryable>(
     connector: Connector<D>,
     wait?: LockWait,
+    options: OpenOptions = {},
   ): Promise<PostgresLog<D>> {
-    return PostgresLog.start(connector, () => Promise.resolve(), wait);
+    return PostgresLog.start(connector, () => Promise.resolve(), wait, options);
   }
 
   /**
-   * Connects and takes the single-writer lock (waiting for it if allowed);
-   * only then migrates the schema and prunes old sessions.
+   * Connects, starts listening for handover requests, and takes the
+   * single-writer lock (waiting for it if allowed); only then migrates the
+   * schema and prunes old sessions.
    */
   private static async start<D extends Queryable>(
     connector: Connector<D>,
     onClose: () => Promise<void>,
     wait?: LockWait,
+    options: OpenOptions = {},
   ): Promise<PostgresLog<D>> {
     const db = await connector.connect();
     const log = new PostgresLog(connector, undefined, onClose);
     try {
-      await log.listenOn(db);
+      let listening: boolean;
+      try {
+        listening = await log.listenOn(db);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new NotificationsUnavailableError(`LISTEN failed (${reason}): ${LISTEN_HINT}`);
+      }
+      if (!listening && options.requireNotifications) {
+        throw new NotificationsUnavailableError(
+          `This connection cannot receive notifications: ${LISTEN_HINT}`,
+        );
+      }
       log.lockWaitedMs = await log.acquire(db, wait);
       for (const statement of MIGRATION) await db.query(statement);
       await pruneSessions(db, Date.now());
@@ -384,14 +418,19 @@ export class PostgresLog<C extends Queryable = Queryable> implements CommandLog 
     }
   }
 
-  /** Listens on the handover channel on `db`, once per connection. */
-  private async listenOn(db: C): Promise<void> {
-    if (this.listening.has(db)) return;
+  /**
+   * Listens on the handover channel on `db`, once per connection. False if
+   * the connection has no way to receive notifications.
+   */
+  private async listenOn(db: C): Promise<boolean> {
+    if (this.listening.has(db)) return true;
     this.listening.add(db);
     try {
-      await listen(db, (payload) => {
+      const listening = await listen(db, (payload) => {
         this.notified(db, payload);
       });
+      if (!listening) this.listening.delete(db);
+      return listening;
     } catch (error) {
       this.listening.delete(db);
       throw error;

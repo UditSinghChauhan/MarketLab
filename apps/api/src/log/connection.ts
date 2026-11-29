@@ -26,6 +26,27 @@ export class ConnectionStringError extends Error {
   override name = "ConnectionStringError";
 }
 
+/**
+ * Refuses a connection pooler's endpoint (Neon's host names end their first
+ * label in `-pooler`). The engine holds a session-level advisory lock and
+ * `LISTEN`s for handover requests on its connection; a transaction-mode
+ * pooler keeps neither, so deploys could not hand over (ADR 0009). The
+ * message names the host, never the credentials.
+ */
+export function assertDirectConnection(databaseUrl: string): void {
+  let host: string;
+  try {
+    host = new URL(databaseUrl).hostname;
+  } catch {
+    throw new ConnectionStringError("DATABASE_URL is not a valid URL");
+  }
+  if (host.includes("-pooler")) {
+    throw new ConnectionStringError(
+      `DATABASE_URL points at a connection pooler (${host}). Use the direct endpoint, the same host without "-pooler": deploys hand the command log over on a direct connection, which needs LISTEN and a session-level lock (DEPLOYMENT.md).`,
+    );
+  }
+}
+
 export function connectionOptions(
   databaseUrl: string,
   readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
