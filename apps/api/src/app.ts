@@ -323,10 +323,15 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(rateLimit, {
     global: false,
     keyGenerator: (request) => clientAddress(request, config.CLIENT_IP_HEADER),
-    errorResponseBuilder: (_request, context) => ({
-      statusCode: 429,
-      ...errorBody("rate_limited", `Too many requests; try again in ${context.after}`),
-    }),
+    // The plugin throws what this returns into the error handler below, so it
+    // is an HttpError: a plain object would reach the generic 4xx branch and
+    // come back as `bad_request` with no message. Retry-After is already set.
+    errorResponseBuilder: (_request, context) =>
+      new HttpError(
+        context.statusCode,
+        "rate_limited",
+        `Too many requests; try again in ${context.after}`,
+      ),
   });
 
   app.addHook("onSend", async (_request, reply) => {
