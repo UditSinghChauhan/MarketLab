@@ -63,17 +63,7 @@ Playwright · axe. Deployed on Render and Neon, both in Singapore.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    B[Browser<br/>landing · terminal · inspector<br/>replay in a Web Worker] -- "1 order (HTTP)" --> A[API<br/>Fastify · zod · HMAC tokens<br/>rate limits · CSP]
-    A -- "2 command" --> H[Engine host<br/>single-writer queue<br/>market clock · read models]
-    H -- "3 write" --> L[(Command log<br/>PostgreSQL<br/>append-only, hashed)]
-    H -- "snapshot" --> S[(Snapshot store<br/>PostgreSQL<br/>engine state + hash)]
-    H -- "4 match" --> E[Matching engine<br/>in memory<br/>price-time priority<br/>seeded bot market]
-    S -. "restore + replay the log's tail on start" .-> E
-    H -- "live updates: book, trades, your fills (SSE)" --> B
-    L -. "verified replay: the browser downloads the log,<br/>replays it in a Web Worker and compares the state hash" .-> B
-```
+[![System architecture: the browser, Cloudflare and Render's router, one Node process (HTTP API, single-writer engine host, matching engine, read models, SSE hub, command-log client) and the Postgres command log](docs/architecture/01-system-architecture.svg)](docs/architecture/01-system-architecture.svg)
 
 An order's path:
 
@@ -91,6 +81,17 @@ An order's path:
 4. The engine matches it in memory, in microseconds, and emits events.
 5. Read models fold the events into candles, the tape, P&L and order traces,
    and the stream pushes them to every open screen.
+
+Five deep dives, drawn the same way. Each has an Excalidraw source beside it, so
+it opens and edits at [excalidraw.com](https://excalidraw.com).
+
+| Diagram                                                                     | What it shows                                                                                  |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [Life of one order](docs/architecture/02-order-lifecycle.svg)               | The request path step by step, and what each failure returns                                   |
+| [Matching engine](docs/architecture/03-matching-engine.svg)                 | A worked fill on the ORBT book, the matching rules, the data structures and the invariants     |
+| [Durability and recovery](docs/architecture/04-durability-and-recovery.svg) | The command log and snapshots, the startup checks, idle-aware persistence and the crash points |
+| [Verified replay](docs/architecture/05-verified-replay.svg)                 | How the browser re-runs the engine and compares state hashes with the server                   |
+| [Deploy handover](docs/architecture/06-deploy-handover.svg)                 | How a new instance takes the single-writer lock from the old one during a deploy               |
 
 ## Design decisions
 
