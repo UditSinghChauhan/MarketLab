@@ -13,8 +13,8 @@
     "bench:guests": "tsx --expose-gc src/bench/guests.ts"
   },
   "dependencies": {
-    "@fastify/compress": "^9.3.0",
-    "@fastify/rate-limit": "^11.2.2",
+    "@fastify/compress": "^9.3.1",
+    "@fastify/rate-limit": "^11.3.0",
     "@fastify/static": "^10.1.11",
     "@marketlab/contracts": "*",
     "@marketlab/engine": "*",
@@ -23,7 +23,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.1",
     "@types/pg": "^8.23.1",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15"
