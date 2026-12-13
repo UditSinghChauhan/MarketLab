@@ -235,10 +235,12 @@ it protects is the shared market, from abuse and from forged requests.
   opaque guest ids ([Security](#security)).
 - **Cold starts on the free plan.** The first visit after about 15 quiet minutes
   waits for the server to wake ([DEPLOYMENT.md](DEPLOYMENT.md)).
-- **A deploy pauses trading briefly.** While the old instance hands the log to
-  the new one, orders get `503` with `Retry-After` and streams reconnect: 0.7–1.4 s
-  locally, plus however long Render takes to switch traffic, which has
-  not been measured ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)).
+- **A deploy pauses trading for a few seconds.** From the moment the old
+  instance hands the log to the new one until Render switches traffic, API
+  requests get `503` with `Retry-After` and streams reconnect; pages stay up.
+  In the first production handover (2026-11-29) this lasted about 6 s: 2.8 s
+  until the new instance was ready, then about 3 s until Render switched
+  ([ADR 0009](docs/adr/0009-deploys-with-a-single-writer.md)).
 
 ## Run it locally
 
