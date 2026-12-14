@@ -312,7 +312,7 @@ account. The old session's command log is kept for seven days.
 
 ## Author
 
-Designed and built by Udit Singh Chauhan.
+Designed and built by Udit Singh.
 
 - GitHub: [UditSinghChauhan](https://github.com/UditSinghChauhan)
 - LinkedIn: [Udit Singh](https://www.linkedin.com/in/udit-singh-31382137a/)
