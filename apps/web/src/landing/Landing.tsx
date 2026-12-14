@@ -268,7 +268,7 @@ export function Landing() {
       <footer className="dark-ui border-t border-line bg-bg">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-4 px-6 py-10 text-sm text-muted">
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-            <span>Designed and built by Udit Singh Chauhan.</span>
+            <span>Designed and built by Udit Singh.</span>
             <ul aria-label="Contact the author" className="flex flex-wrap gap-x-6 gap-y-2">
               <li>
                 <a href={GITHUB} className="hover:text-text">
